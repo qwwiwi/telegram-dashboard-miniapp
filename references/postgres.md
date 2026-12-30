@@ -1050,7 +1050,7 @@ def test_only_the_empty_database_of_create_db_is_a_target(moved: Server, command
     good = env_file.read_text(encoding="utf-8")
     moved.sql("CREATE DATABASE dashboard_theirs OWNER dashboard")
     for bad in (good.replace("/dashboard\n", "/dashboard_theirs\n"), good.replace("@127.0.0.1:", "@db.example.com:"),
-                good + "DATABASE_URL=postgresql://dashboard:0@127.0.0.1:5432/dashboard_theirs\n"):
+                good + "  DATABASE_URL=postgresql://dashboard:0@127.0.0.1:5432/dashboard_theirs\n"):
         env_file.write_text(bad, encoding="utf-8")
         refused(moved, command, "DATABASE_URL")
     env_file.write_text(good, encoding="utf-8")

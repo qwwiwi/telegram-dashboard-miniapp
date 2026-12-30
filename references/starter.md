@@ -1867,7 +1867,8 @@ def test_a_failed_new_password_leaves_the_old_one_working(server: Server) -> Non
                        ("psql", psql.replace("exec ", '[ "$PGUSER" != dashboard ] || exit 2\nexec '))):  # no login over the socket
         real = (server.root / "bin" / name).read_text(encoding="utf-8") if (server.root / "bin" / name).exists() else None
         server.script(server.root / "bin" / name, body)
-        assert server.run("create_db.sh", "--new-password").returncode != 0
+        failed = server.run("create_db.sh", "--new-password")
+        assert failed.returncode != 0 and ("old password" in failed.stderr) == (name == "mv")  # the others stop before any change
         assert server.sql(verifier) == before and env_file.read_text(encoding="utf-8") == text, name
         (server.root / "bin" / name).unlink()
         if real is not None:
