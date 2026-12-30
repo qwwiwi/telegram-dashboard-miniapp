@@ -1119,6 +1119,46 @@ sudo systemd-run --quiet --wait --pipe -p User=dashboard -p WorkingDirectory=/op
   /opt/dashboard/venv/bin/python -c 'import os; from bot import bot; print(bot.bot_reply("/alerts", int(os.environ["ALERTS_OWNER_ID"])))'
 ```
 
+**Тест команды.** Добавляйте этот файл, только если бот отвечает на `/alerts`. Если настройки меняют на экране, команды у бота нет и файл не нужен.
+
+`tests/test_alerts_command.py`:
+
+```python
+"""The bot answers /alerts: only for a bot with this command (references/alerts.md, section 12)."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+import pytest
+
+from alerts import store
+from app.db import connect, migrate
+from bot import bot as bot_module
+
+OWNER, SECOND = 5_000_000_011, 222  # the first id is above 2**31 on purpose
+APP = "https://dashboard.example.com/"
+
+
+def test_bot_answers_alerts_to_the_owner_only(new_db: Callable[[], str], monkeypatch: pytest.MonkeyPatch) -> None:
+    url = new_db()
+    fresh = connect(url)
+    migrate(fresh, [OWNER])
+    store.ensure_tables(fresh, OWNER)
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "call", lambda token, method, body, timeout=40: calls.append(body["text"]))
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("ALERTS_OWNER_ID", str(OWNER))
+    for who, text in ((OWNER, "/alerts time 07:15"), (SECOND, "/alerts time 01:00"), (OWNER, "/start")):
+        bot_module.handle("t", {"message": {"chat": {"id": who, "type": "private"}, "from": {"id": who}, "text": text}},
+                          frozenset({OWNER, SECOND}), APP)
+    assert "в 07:15" in calls[0] and "только владелец" in calls[1] and "кнопку" in calls[2]
+    assert store.load_cfg(fresh)["digest.time"] == "07:15"
+    fresh.close()
+    monkeypatch.setenv("DATABASE_URL", "")
+    assert "недоступна" in (store.bot_reply("/alerts", OWNER) or "")
+```
+
 ## 13. Безопасность
 
 1. **Получатели.** Сообщения уходят только тем, кто есть в `alert_recipients` и не отозван в `allowed_users`. Отзыв доступа сразу прекращает рассылку.
@@ -1154,7 +1194,7 @@ sudo systemd-run --quiet --wait --pipe -p User=dashboard -p WorkingDirectory=/op
 8. настройки: проверка значений, неизвестный ключ отклоняется;
 9. токен не попадает в текст ошибки и в лог на уровне `INFO`; агент не видит `BOT_TOKEN`.
 
-Запуск вместе с тестами каркаса: `bash tools/with_pg.sh venv/bin/python -m pytest`. Таблицу `events` тест создаёт сам, той же командой, что в `database.md`.
+Запуск вместе с тестами каркаса: `bash tools/with_pg.sh venv/bin/python -m pytest`. Тест команды `/alerts` лежит отдельно, в разделе 12. Таблицу `events` тест создаёт сам, той же командой, что в `database.md`.
 
 `tests/test_alerts.py`:
 
@@ -1177,7 +1217,6 @@ import pytest
 
 from alerts import morning, store
 from app.db import UTC_NOW, Conn, connect, migrate
-from bot import bot as bot_module
 
 OWNER, SECOND = 5_000_000_011, 222  # the first id is above 2**31 on purpose
 NOW = datetime(2026, 3, 20, 9, 5, tzinfo=timezone.utc)
@@ -1393,25 +1432,6 @@ def test_silence_is_measured_in_real_hours(conn: Conn) -> None:
     assert morning.last_hours(conn, "lead", now, 6) == 1 and morning.last_hours(conn, "lead", now, 5) == 0
 
 
-def test_bot_answers_alerts_to_the_owner_only(conn: Conn, new_db: Callable[[], str], monkeypatch: pytest.MonkeyPatch) -> None:
-    url = new_db()
-    fresh = connect(url)
-    migrate(fresh, [OWNER])
-    store.ensure_tables(fresh, OWNER)
-    calls: list[str] = []
-    monkeypatch.setattr(bot_module, "call", lambda token, method, body, timeout=40: calls.append(body["text"]))
-    monkeypatch.setenv("DATABASE_URL", url)
-    monkeypatch.setenv("ALERTS_OWNER_ID", str(OWNER))
-    for who, text in ((OWNER, "/alerts time 07:15"), (SECOND, "/alerts time 01:00"), (OWNER, "/start")):
-        bot_module.handle("t", {"message": {"chat": {"id": who, "type": "private"}, "from": {"id": who}, "text": text}},
-                          frozenset({OWNER, SECOND}), APP)
-    assert "в 07:15" in calls[0] and "только владелец" in calls[1] and "кнопку" in calls[2]
-    assert store.load_cfg(fresh)["digest.time"] == "07:15"
-    fresh.close()
-    monkeypatch.setenv("DATABASE_URL", "")
-    assert "недоступна" in (store.bot_reply("/alerts", OWNER) or "")
-
-
 def test_settings_command(conn: Conn) -> None:
     assert "в 08:30" in store.alerts_command(conn, "time 08:30") and "выключена" in store.alerts_command(conn, "digest off")
     assert "Не понял" in store.alerts_command(conn, "time 25:00") and "Не понял" in store.alerts_command(conn, "metrics no.such")
@@ -1462,7 +1482,7 @@ def test_token_never_leaks(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCa
 
 ## 16. Что проверено, что нет
 
-Что запускалось. Блоки кода извлечены из этого файла (первый блок раздела 4 – `alerts/store.py`, блоки раздела 12 – правки `bot/bot.py`, блок раздела 14 – `tests/test_alerts.py`, остальные подряд – `alerts/morning.py`) и положены на каркас из `starter.md`. Тесты прогнаны под pytest на Python 3.12 и настоящем PostgreSQL 17 (временный сервер из `tools/with_pg.sh`), пропущенных нет. Сеть подставная: в Telegram и OpenRouter ничего не отправлялось, агент запускался как подставная команда. Картинки проверены как настоящие PNG, их вид на телефоне не смотрелся; без таблицы `events` сводка уходит, а код возврата равен 1. Время «старой» строки передаётся параметром, а не функцией базы: его задаёт код.
+Что запускалось. Блоки кода извлечены из этого файла (первый блок раздела 4 – `alerts/store.py`, блоки раздела 12 – правки `bot/bot.py` и `tests/test_alerts_command.py`, блок раздела 14 – `tests/test_alerts.py`, остальные подряд – `alerts/morning.py`) и положены на каркас из `starter.md`. Тесты прогнаны под pytest на Python 3.12 и настоящем PostgreSQL 17 (временный сервер из `tools/with_pg.sh`), пропущенных нет. Сеть подставная: в Telegram и OpenRouter ничего не отправлялось, агент запускался как подставная команда. Картинки проверены как настоящие PNG, их вид на телефоне не смотрелся; без таблицы `events` сводка уходит, а код возврата равен 1. Время «старой» строки передаётся параметром, а не функцией базы: его задаёт код.
 
 Не проверено:
 - реальная отправка в Telegram: формат вызовов `sendPhoto`, `sendMediaGroup`, `sendMessage` и пределы (подпись 1024, сообщение 4096, альбом 2–10, размер фото, кнопка `web_app` только в личном чате) собраны по документации Bot API, но не сверены с ней в этой работе;

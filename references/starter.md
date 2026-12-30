@@ -1738,7 +1738,7 @@ FAKES = {
 last="${*: -1}"
 case "$last" in *.*) unit="$SANDBOX/active/$last" ;; *) unit="$SANDBOX/active/$last.service" ;; esac
 case "$1" in
-  start) touch "$unit" ;;
+  start) [ -e "$SANDBOX/etc/systemd/system/${unit##*/}.d/zz-dashboard-move.conf" ] || touch "$unit" ;;  # held units do not start
   stop) rm -f "$unit" ;;
   show) echo 77 ;;
   is-active)
@@ -1851,9 +1851,30 @@ def test_create_db_never_touches_a_foreign_role_or_database(server: Server, take
 
 def test_create_db_undoes_its_own_half_done_work(server: Server) -> None:
     settings(server)
-    server.script(server.root / "bin/chown", "exit 1")  # a failure after the role and the database were made
+    server.script(server.root / "bin/mv", "exit 1")  # a failure after the role and the database were made
     assert server.run("create_db.sh").returncode != 0
     assert "dashboard" not in server.databases() and server.sql("SELECT 1 FROM pg_roles WHERE rolname='dashboard'") == []
+
+
+def test_a_failed_new_password_leaves_the_old_one_working(server: Server) -> None:
+    env_file = settings(server)
+    assert server.run("create_db.sh").returncode == 0
+    text = env_file.read_text(encoding="utf-8")
+    verifier = "SELECT rolpassword FROM pg_authid WHERE rolname='dashboard'"
+    before = server.sql(verifier)
+    psql = (server.root / "bin/psql").read_text(encoding="utf-8")
+    for name, body in (("mv", "exit 1"), ("chown", "exit 1"),  # the settings file cannot be written
+                       ("psql", psql.replace("exec ", '[ "$PGUSER" != dashboard ] || exit 2\nexec '))):  # no login over the socket
+        real = (server.root / "bin" / name).read_text(encoding="utf-8") if (server.root / "bin" / name).exists() else None
+        server.script(server.root / "bin" / name, body)
+        assert server.run("create_db.sh", "--new-password").returncode != 0
+        assert server.sql(verifier) == before and env_file.read_text(encoding="utf-8") == text, name
+        (server.root / "bin" / name).unlink()
+        if real is not None:
+            server.script(server.root / "bin" / name, real)
+    server.sql("ALTER DATABASE dashboard OWNER TO postgres")  # somebody else's database behind the same name
+    refused = server.run("create_db.sh", "--new-password")
+    assert "nothing proves" in refused.stderr and server.sql(verifier) == before
 
 
 def test_restore_check_uses_its_own_database_and_stops_on_errors(server: Server) -> None:
@@ -1890,7 +1911,7 @@ sudo apt update && sudo apt install -y python3-venv rsync curl
 python3 -c 'import sys; print(sys.version); sys.exit(sys.version_info < (3, 12))' || echo "STOP: Python 3.12+ is needed"
 ```
 
-В Ubuntu 24.04 и новее Python подходит. В Ubuntu 22.04 системный Python старше (3.10): остановитесь и решите с владельцем, обновлять ли сервер. Системный Python не подменяйте.
+В Ubuntu 24.04 и новее Python подходит. В Ubuntu 22.04 системный Python старше (3.10). Если рядом уже стоит Python 3.12 (`python3.12 --version`, нужен и его пакет `python3.12-venv`), создавайте окружение им: в команде ниже `sudo python3.12 -m venv venv` вместо `sudo python3 -m venv venv`. Больше ничего не меняется: зависимости и службы берут Python из `venv`. Если Python 3.12 нет, остановитесь и решите с владельцем, обновлять ли сервер. Системный Python не подменяйте.
 
 **Пользователь, код, окружение**
 
@@ -1952,7 +1973,7 @@ stop() { echo "STOP: $1" >&2; exit 1; }
 mode="${1:-create}"
 if [[ "$mode" != create && "$mode" != --new-password ]]; then stop "unknown argument: $mode"; fi
 if [[ "$(id -u)" -ne 0 ]]; then stop "run as root (sudo)"; fi
-if [[ ! -f "$env_file" ]]; then stop "no $env_file: create the settings files first"; fi
+if [[ ! -f "$env_file" || -L "$env_file" ]]; then stop "no ordinary file $env_file: create the settings files first"; fi
 if [[ "$mode" == create ]] && grep -q '^DATABASE_URL=.' "$env_file"; then
   echo "DATABASE_URL is already set in $env_file, nothing changed"
   exit 0
@@ -1968,21 +1989,47 @@ if [[ "$mode" == create ]]; then
   if [[ -n "$taken" ]]; then
     stop "«dashboard» already exists in cluster $PGCLUSTER ($taken) and was not made by this run. Nothing changed (postgres.md, section 3)"
   fi
-elif ! grep -Eq "^DATABASE_URL=\"?postgresql://dashboard:[^@]+@127\.0\.0\.1:$port/dashboard\"?\$" "$env_file"; then
-  stop "DATABASE_URL in $env_file is not the role «dashboard» on 127.0.0.1:$port. Nothing changed"
+else
+  if [[ "$(grep -c '^[[:space:]]*DATABASE_URL' "$env_file")" != 1 ]] \
+    || ! grep -Eq "^DATABASE_URL=\"?postgresql://dashboard:[^@]+@127\.0\.0\.1:$port/dashboard\"?\$" "$env_file"; then
+    stop "DATABASE_URL in $env_file is not the role «dashboard» on 127.0.0.1:$port. Nothing changed"
+  fi
+  # t: create_db.sh made this database; f: somebody else did; empty: it does not even belong to the role «dashboard».
+  owned="$(admin -c "SELECT coalesce(shobj_description(d.oid, 'pg_database') LIKE 'dashboard: %', false) FROM pg_database d
+                     JOIN pg_roles r ON r.oid = d.datdba WHERE d.datname = 'dashboard' AND r.rolname = 'dashboard' AND NOT r.rolsuper")"
 fi
 
-made_role="" made_db=""
+made_role="" made_db="" old_verifier="" finished=""
 work="$(mktemp -d "$env_file.XXXXXX")"  # mode 700, next to the settings file
 cleanup() {
-  local code=$?
   rm -rf "$work"
-  if [[ $code -ne 0 ]]; then  # undo only what this very run has created
+  if [[ -z "$finished" ]]; then  # undo only what this very run has created or changed
+    if [[ -n "$old_verifier" ]]; then
+      admin <<<"ALTER ROLE dashboard PASSWORD '$old_verifier'" && echo "the old password stays in force" >&2
+    fi
     if [[ -n "$made_db" ]]; then admin -c 'DROP DATABASE dashboard' || true; fi
     if [[ -n "$made_role" ]]; then admin -c 'DROP ROLE dashboard' || true; fi
   fi
 }
 trap cleanup EXIT
+
+log_in() {  # with the password $1, the way the dashboard does it
+  echo "127.0.0.1:$port:dashboard:dashboard:$1" >"$work/pgpass"
+  chmod 600 "$work/pgpass"
+  PGPASSFILE="$work/pgpass" psql -X -q -At -w -h 127.0.0.1 -p "$port" -U dashboard -d dashboard -c 'SELECT 1' >/dev/null 2>&1
+}
+socket_login() {  # backups, the digest and /alerts come over the local socket without a password
+  runuser -u dashboard -- psql -X -q -At -w -d dashboard -c 'SELECT 1' >/dev/null \
+    || stop "the local login without a password (peer, see pg_hba.conf) does not work, $env_file is unchanged"
+}
+
+if [[ "$mode" == --new-password ]]; then
+  if [[ "$owned" == f ]] && log_in "$(sed -nE 's|^DATABASE_URL="?postgresql://dashboard:([^@]+)@.*|\1|p' "$env_file")"; then
+    owned=t  # an installation without the mark: the working password in the settings is the proof
+  fi
+  if [[ "$owned" != t ]]; then stop "nothing proves that the role and the database «dashboard» are this dashboard's own. Nothing changed"; fi
+  socket_login
+fi
 
 secret="$(python3 - <<'PY'
 import base64, hashlib, hmac, secrets
@@ -1998,33 +2045,33 @@ PY
 password="${secret%% *}"
 verifier="${secret#* }"
 
+# The new settings file is ready before anything changes in PostgreSQL: at the end it only takes the place of the old one.
+{
+  awk '!/^DATABASE_URL=/' "$env_file"
+  echo "DATABASE_URL=postgresql://dashboard:$password@127.0.0.1:$port/dashboard"
+} >"$work/env"
+chown dashboard:dashboard "$work/env"
+chmod 600 "$work/env"
+
 if [[ "$mode" == create ]]; then
   # CREATE fails when the name appeared a moment ago, so another role or database is never changed.
   admin <<<"CREATE ROLE dashboard LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$verifier'"
   made_role=yes
   admin -c "CREATE DATABASE dashboard OWNER dashboard TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"
   made_db=yes
-  admin -c 'REVOKE ALL ON DATABASE dashboard FROM PUBLIC'
+  admin -c 'REVOKE ALL ON DATABASE dashboard FROM PUBLIC' \
+        -c "COMMENT ON DATABASE dashboard IS 'dashboard: made by create_db.sh'"  # move_sqlite.sh works only with this mark
 else
+  old_verifier="$(admin -c "SELECT rolpassword FROM pg_authid WHERE rolname = 'dashboard'")"
+  if [[ -z "$old_verifier" ]]; then stop "the role «dashboard» has no password. Nothing changed"; fi
   admin <<<"ALTER ROLE dashboard PASSWORD '$verifier'"
 fi
 
-# Log in the way the dashboard will, before the settings file is changed.
-echo "127.0.0.1:$port:dashboard:dashboard:$password" >"$work/pgpass"
-chmod 600 "$work/pgpass"
-PGPASSFILE="$work/pgpass" psql -X -q -At -w -h 127.0.0.1 -p "$port" -U dashboard -d dashboard -c 'SELECT 1' >/dev/null \
-  || stop "the login with the new password failed, $env_file is unchanged"
-# Backups, the digest and /alerts come over the local socket without a password.
-runuser -u dashboard -- psql -X -q -At -w -d dashboard -c 'SELECT 1' >/dev/null \
-  || stop "the local login without a password (peer, see pg_hba.conf) does not work, $env_file is unchanged"
-
-{
-  grep -v '^DATABASE_URL=' "$env_file" || true
-  echo "DATABASE_URL=postgresql://dashboard:$password@127.0.0.1:$port/dashboard"
-} >"$work/env"
-chown dashboard:dashboard "$work/env"
-chmod 600 "$work/env"
+log_in "$password" || stop "the login with the new password failed, $env_file is unchanged"
+socket_login
+trap '' HUP INT TERM  # the role and the file change together or not at all
 mv "$work/env" "$env_file"
+finished=yes
 echo "done: database «dashboard», cluster $PGCLUSTER, 127.0.0.1:$port; DATABASE_URL is written to $env_file"
 ```
 
