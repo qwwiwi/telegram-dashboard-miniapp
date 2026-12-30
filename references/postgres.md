@@ -169,7 +169,10 @@ mv "$f.tmp" "$f"
 Файлы настроек – секреты. Копируйте их после каждого изменения, в ту же закрытую папку или туда, где владелец хранит пароли, и никогда – в git и чат (скрипт с теми же `set` и `umask`, что выше):
 
 ```bash
-ssh <сервер> 'sudo sh -c "cd / && tar -cz etc/dashboard etc/caddy/Caddyfile etc/systemd/system/dashboard*"' >"$HOME/dashboard-copies/settings.tar.gz"
+f="$HOME/dashboard-copies/settings.tar.gz"
+ssh <сервер> 'sudo sh -c "cd / && tar -cz etc/dashboard etc/caddy/Caddyfile etc/systemd/system/dashboard*"' >"$f.tmp"
+gzip -t "$f.tmp"          # a broken transfer never replaces the good copy
+mv "$f.tmp" "$f"
 ```
 
 **Проверить восстановление.** Копия, которую ни разу не восстанавливали, – не копия:
@@ -192,8 +195,17 @@ cd / && sudo cat <файл копии> | sudo -u dashboard pg_restore --cluster 
 
 4. Проверьте порт в `DATABASE_URL` файлов `alerts.env` и `bot.env` (если они есть): он мог измениться.
 5. Если копии настроек нет, выпустите новые значения. Токен бота – в BotFather, `SESSION_SECRET` и ключи входа из браузера – новые случайные. Ключ сборщика восстановить нельзя, а его имя в базе занято: `... -m app.keys revoke collector`, затем `... -m app.keys create collector-2`, новый ключ – в `collector.env`.
-6. Запустите службы, затем проверьте, что сборщика пускают: `sudo systemctl start dashboard-collector`, и в `ingest_log` появилась свежая строка.
-7. Если была роль `dashboard_view`, выполните SQL из раздела 4 ещё раз: права в копию не входят.
+6. **Закройте доступ заново.** Копии до суток: тот, кого отозвали после неё, снова числится допущенным. До запуска служб покажите владельцу, кто сейчас допущен, и отзовите лишних. Сессии браузера закройте все (если такой вход подключён):
+
+```bash
+cd /
+sudo -u dashboard psql --cluster 17/main dashboard -c "SELECT tg_id, name FROM allowed_users WHERE revoked_at IS NULL" -c "SELECT name FROM ingest_keys WHERE revoked_at IS NULL"
+sudo -u dashboard psql --cluster 17/main dashboard -c "UPDATE allowed_users SET revoked_at = to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE tg_id = <id>"
+sudo -u dashboard psql --cluster 17/main dashboard -c "DELETE FROM web_sessions" -c "DELETE FROM login_attempts"
+```
+
+7. Запустите службы, затем проверьте, что сборщика пускают: `sudo systemctl start dashboard-collector`, и в `ingest_log` появилась свежая строка.
+8. Если была роль `dashboard_view`, выполните SQL из раздела 4 ещё раз: права в копию не входят.
 
 ## 6. Маленький сервер и обслуживание
 
@@ -299,7 +311,8 @@ sudo bash /opt/dashboard-new/deploy/move_sqlite.sh check
 
 Дашборд работает, ничего не меняется. Скрипт:
 - берёт путь к базе у **работающей** службы, а не из инструкции;
-- находит все службы и таймеры дашборда и запоминает, какие включены. Если вашего сборщика в списке нет, остановитесь: он не остановится при переезде;
+- находит службы, которые используют папки дашборда, и их таймеры, и запоминает, какие включены. Просмотрите список. Вашего сборщика в нём нет – остановитесь: он не остановится при переезде. Есть чужая служба – тоже остановитесь;
+- проверяет вход в новую базу и то, что она пустая;
 - показывает файлы, которые есть только в старой папке (`LOOK`). Нужные положите в `/opt/dashboard-new`;
 - переносит копию данных во временную базу и сверяет её. Здесь всплывают все отказы переноса, пока ничего не остановлено: повреждённый файл, лишняя таблица, текст, который PostgreSQL не принимает.
 
@@ -327,7 +340,7 @@ sudo bash /root/dashboard-move/move_sqlite.sh switch
 sudo bash /root/dashboard-move/move_sqlite.sh open
 ```
 
-Включается всё, что работало до переезда. С этого момента новые данные есть только в PostgreSQL. Проверьте:
+Включается всё, что работало до переезда. Если какая-то служба не запустилась, скрипт назовёт её: исправьте и повторите ту же команду. С этого момента новые данные есть только в PostgreSQL. Проверьте:
 
 1. Сборщик: `sudo systemctl start dashboard-collector`, затем `cd / && sudo -u dashboard psql --cluster 17/main dashboard -c "SELECT * FROM ingest_log ORDER BY id DESC LIMIT 3"`. Прежний ключ работает, менять его не нужно.
 2. Если бот отвечает на `/alerts`: владелец отправляет `/alerts` и видит свои настройки. Без Telegram – команда в конце раздела 12 `alerts.md`.
@@ -361,7 +374,7 @@ sudo sed -i '/^DATABASE_URL=/d' /etc/dashboard/backend.env
 
 ### Когда всё хорошо
 
-Через неделю без замечаний, после «да» владельца: удалите строку `DB_PATH` из `backend.env`, `alerts.env` и `bot.env`, папки `/opt/dashboard-sqlite` (старая команда выкладки могла занести туда `.env` и `.git`) и `/root/dashboard-move`. Копию `before-postgres-<время>.db` увезите с сервера и храните вместе с остальными, затем удалите её и старый файл базы.
+Через неделю без замечаний, после «да» владельца: удалите строку `DB_PATH` из `backend.env`, `alerts.env` и `bot.env`, папки `/opt/dashboard-sqlite` (старая команда выкладки могла занести туда `.env` и `.git`) и `/root/dashboard-move`. Копию `before-postgres-<время>.db` увезите с сервера и храните вместе с остальными, затем удалите её, старый файл базы и старую копию `/var/lib/dashboard/backup/dashboard.db`.
 
 ### Если вы уже переходили на Postgres по старой версии этого файла
 
@@ -399,7 +412,7 @@ stop() { echo "STOP: $1" >&2; exit 1; }
 say() { echo "== $1"; }
 stage() { cat "$state/stage" 2>/dev/null || echo none; }
 as_dashboard() { runuser -u dashboard -- "$@"; }
-ask() { as_dashboard psql -X -At -v ON_ERROR_STOP=1 -d dashboard -c "$1"; }
+ask() { as_dashboard psql -X -At -w -v ON_ERROR_STOP=1 -d dashboard -c "$1"; }
 
 # A consistent copy of the SQLite file $1 into the new file $2, checked for damage.
 snapshot() {
@@ -429,21 +442,22 @@ import_into() {
 
 stop_units() {
   local unit
-  while read -r unit _; do systemctl stop "$unit"; done <"$state/units"
+  while read -r unit _; do systemctl stop "$unit" || true; done <"$state/units"  # the next loop decides
   while read -r unit _; do
     if systemctl is-active --quiet "$unit"; then stop "$unit does not stop"; fi
   done <"$state/units"
 }
 
-start_units() {
-  local unit was
+start_units() {  # one broken unit does not keep the others from starting
+  local unit was broken=""
   while read -r unit was; do
-    if [[ "$was" == active ]]; then systemctl start "$unit"; fi
+    if [[ "$was" == active ]] && ! systemctl start "$unit"; then broken="$broken $unit"; fi
   done < <(tac "$state/units")
+  if [[ -n "$broken" ]]; then stop "did not start:$broken. Repair (journalctl -u <unit>) and repeat this command"; fi
 }
 
 check() {
-  local pid db unit name found work extra
+  local pid db unit name found work extra url
   if [[ "$(stage)" != none && "$(stage)" != checked ]]; then stop "the move has already begun (stage: $(stage))"; fi
   if [[ ! -x "$new/venv/bin/python" ]]; then stop "no prepared code in $new"; fi
   if [[ -e "$old" ]]; then stop "$old already exists: look what it is and move it away first"; fi
@@ -455,14 +469,24 @@ check() {
   if [[ -z "$db" ]]; then stop "the running service has no DB_PATH: this is not the SQLite version"; fi
   if [[ "$db" != /* ]]; then db="$(readlink "/proc/$pid/cwd")/$db"; fi
   if [[ ! -f "$db" ]]; then stop "the running service points to $db, but there is no such file"; fi
+  db="$(readlink -f "$db")"
+  if [[ "$db" == "$code/"* ]]; then stop "the database lies inside $code, and this folder will be replaced. Move the file out first"; fi
+
+  # The target: both ways to log in work and nothing has been moved into it yet.
+  [[ "$(ask "SELECT to_regclass('sqlite_import') IS NULL AND to_regclass('metric_values') IS NULL")" == t ]] \
+    || stop "the PostgreSQL database «dashboard» does not answer or already has tables (postgres.md, section 7, «Новая попытка»)"
+  url="$(sed -n 's/^DATABASE_URL=//p' "$conf/backend.env")"
+  DATABASE_URL="${url//\"/}" as_dashboard "$new/venv/bin/python" -c \
+    'import os, psycopg; psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5).close()' \
+    || stop "DATABASE_URL in $conf/backend.env does not log in"
 
   install -d -m 700 "$state"
-  # Every unit of the dashboard: by name, or because it uses its folders. Timers first: that is the order of stopping.
-  found="$( { cd "$units"; ls -d dashboard*.service dashboard*.timer; grep -lsE '/(opt|etc)/dashboard(/|"|$)' ./*.service; } \
-    2>/dev/null | sed 's|^\./||' | sort -u)" || true
+  # Every service that uses the dashboard's folders, with its timer. Timers first: that is the order of stopping.
+  found="$(cd "$units" && grep -lsE '/(opt|etc|var/lib)/dashboard(/|"|[[:space:]]|$)' ./*.service | sed 's|^\./||')" || true
+  if [[ "$found" == *@* ]]; then stop "a template unit is among the dashboard's services, this script cannot stop its instances: $found"; fi
   while read -r unit; do
     name="${unit%.service}.timer"
-    if [[ "$unit" == *.service && -f "$units/$name" ]]; then echo "$name"; fi
+    if [[ -f "$units/$name" ]]; then echo "$name"; fi
     echo "$unit"
   done <<<"$found" | sort -u | sort -t. -k2,2r -s | while read -r unit; do
     echo "$unit $(systemctl is-active "$unit" || true)"
@@ -481,7 +505,7 @@ check() {
     say "LOOK: cron also uses $code, switch these jobs off yourself for the time of the move:"
     echo "$extra"
   fi
-  extra="$(diff -rq --exclude=venv --exclude=__pycache__ --exclude=tests "$code" "$new" | grep "^Only in $code[/:]")" || true
+  extra="$(diff -rq --exclude=venv --exclude=__pycache__ --exclude=tests "$code" "$new" | grep "^Only in ${code}[/:]")" || true
   if [[ -n "$extra" ]]; then
     say "LOOK: these files exist only in the old folder. If the dashboard or a collector needs one, put it into $new:"
     echo "$extra"
@@ -563,7 +587,7 @@ PY
 }
 
 open_all() {
-  if [[ "$(stage)" != switched ]]; then stop "run «switch» first (stage: $(stage))"; fi
+  case "$(stage)" in switched | opened) ;; *) stop "run «switch» first (stage: $(stage))" ;; esac
   echo opened >"$state/stage"
   start_units
   say "started as before the move:"
@@ -599,12 +623,13 @@ back() {
   local db moved name
   case "$(stage)" in none | checked) stop "nothing to return from (stage: $(stage))" ;; esac
   db="$(cat "$state/db_path")"
-  if [[ "${1:-}" != --without-revokes ]]; then
-    moved="$(ask "SELECT to_regclass('sqlite_import') IS NOT NULL")" \
-      || stop "PostgreSQL does not answer, so nobody knows who was revoked since the move. Repair it, or run
-  «back --without-revokes» and close the access of those people by hand at once"
-  else
-    moved=f
+  moved="$(ask "SELECT to_regclass('sqlite_import') IS NOT NULL")" || moved=unknown
+  if [[ "$moved" == unknown && "${1:-}" != --without-revokes ]]; then
+    stop "PostgreSQL does not answer, so nobody knows who was revoked since the move and what new data there is. Repair it.
+  Last resort: «back --without-revokes». Everything that arrived after «open» is lost, and you must close the access
+  of the people revoked since the move by hand at once"
+  elif [[ "$moved" != unknown && "${1:-}" == --without-revokes ]]; then
+    stop "PostgreSQL answers, --without-revokes is not needed: run «back»"
   fi
   if [[ "$moved" == t && "${1:-}" != --lose-new-data ]] \
     && [[ "$(stage)" == opened || "$(ask 'SELECT count(*) FROM ingest_log')" != "$(cat "$state/ingest_rows" 2>/dev/null)" ]]; then
@@ -624,7 +649,7 @@ back() {
     if [[ -d "$code" ]]; then mv "$code" "$new"; fi
     mv "$old" "$code"
   fi
-  if [[ -d "$state/unit-files" ]]; then cp -a "$state/unit-files/." "$units/"; fi
+  if [[ -d "$state/unit-files" ]]; then cp -a "$state/unit-files/"* "$units/"; fi
   systemctl daemon-reload
   start_units
   mv "$state" "$state-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -661,6 +686,11 @@ from tests.test_deploy import ROOT, Server, server  # noqa: F401 - the fixture
 from tests.test_sqlite_to_postgres import OLD_SCHEMA
 
 ACTIVE = {"dashboard.service", "dashboard-bot.service", "dashboard-collector.timer", "ads.timer"}
+FOREIGN = "dashboards-other.service"  # a neighbour with a similar name
+
+
+def old_unit(server: Server) -> str:  # noqa: F811
+    return f"EnvironmentFile={server.root}/etc/dashboard/x.env\n"
 
 
 class Health(BaseHTTPRequestHandler):
@@ -696,10 +726,10 @@ def moved(server: Server, monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]: 
     units = root / "etc/systemd/system"
     units.mkdir(parents=True)
     for name in ("dashboard.service", "dashboard-bot.service", "dashboard-collector.service", "dashboard-collector.timer", "ads.timer"):
-        (units / name).write_text("old unit\n", encoding="utf-8")
+        (units / name).write_text(old_unit(server), encoding="utf-8")
     (units / "ads.service").write_text(f"ExecStart={root}/opt/dashboard/venv/bin/python ads.py\n", encoding="utf-8")
-    (units / "other.service").write_text("ExecStart=/opt/other\n", encoding="utf-8")
-    for name in ACTIVE | {"other.service"}:
+    (units / "dashboards-other.service").write_text("ExecStart=/opt/dashboards-other/run\n", encoding="utf-8")
+    for name in ACTIVE | {FOREIGN}:
         (root / "active" / name).touch()
     process = root / "proc/77"
     process.mkdir(parents=True)
@@ -729,7 +759,7 @@ def moved(server: Server, monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]: 
 
 
 def active(server: Server) -> set[str]:  # noqa: F811
-    return {p.name for p in (server.root / "active").iterdir()} - {"other.service"}
+    return {p.name for p in (server.root / "active").iterdir()} - {FOREIGN}
 
 
 def step(server: Server, *args: str) -> str:  # noqa: F811
@@ -749,7 +779,8 @@ def test_the_real_database_moves_and_the_way_back_is_free(moved: Server) -> None
     assert said.count("all tables match") == 2 and active(moved) == {"dashboard.service"}  # only the backend works
     assert moved.sql("SELECT value FROM metric_values", "dashboard") == [(777.5,)]
     assert "port=" in (root / "etc/dashboard/bot.env").read_text(encoding="utf-8")
-    assert (root / "etc/systemd/system/dashboard.service").read_text(encoding="utf-8") != "old unit\n"
+    assert (root / "etc/systemd/system/dashboard.service").read_text(encoding="utf-8") != old_unit(moved)
+    assert (root / "active" / FOREIGN).exists()
     assert (root / "var/lib/dashboard/real/live.db").read_bytes() == live
     moved.sql("UPDATE allowed_users SET revoked_at='2026-03-05 00:00:00' WHERE tg_id=2;"
               "INSERT INTO allowed_users(tg_id, revoked_at) VALUES (3, '2026-03-05 00:00:00')", "dashboard")
@@ -758,7 +789,8 @@ def test_the_real_database_moves_and_the_way_back_is_free(moved: Server) -> None
     db.close()
     step(moved, "back")  # nothing new has arrived: no questions
     assert active(moved) == ACTIVE and (root / "opt/dashboard/old_code").exists() and (root / "opt/dashboard-new/app").exists()
-    assert (root / "etc/systemd/system/dashboard.service").read_text(encoding="utf-8") == "old unit\n"
+    assert (root / "etc/systemd/system/dashboard.service").read_text(encoding="utf-8") == old_unit(moved)
+    assert "already has tables" in moved.run("move_sqlite.sh", "check").stderr  # a new attempt needs an empty database
     db = sqlite3.connect(root / "var/lib/dashboard/real/live.db")
     assert db.execute("SELECT tg_id FROM allowed_users WHERE revoked_at IS NULL").fetchall() == [(1,)]  # stay revoked
     assert db.execute("SELECT count(*) FROM web_sessions").fetchone() == (0,)
@@ -791,7 +823,35 @@ def test_a_failed_move_leaves_everything_to_return(moved: Server) -> None:
     assert active(moved) == ACTIVE and (moved.root / "opt/dashboard/old_code").exists()
 
 
+def test_open_and_back_survive_a_unit_that_does_not_start(moved: Server) -> None:
+    step(moved, "check")
+    step(moved, "switch")
+    fake = moved.root / "bin/systemctl"
+    works = fake.read_text(encoding="utf-8")
+    fake.write_text(works.replace("  start) ", '  start) case "$last" in dashboard-bot*) exit 1 ;; esac; '), encoding="utf-8")
+    failed = moved.run("move_sqlite.sh", "open")
+    assert failed.returncode != 0 and "did not start: dashboard-bot.service" in failed.stderr
+    assert active(moved) == ACTIVE - {"dashboard-bot.service"}  # the others work
+    assert "is not needed" in moved.run("move_sqlite.sh", "back", "--without-revokes").stderr  # PostgreSQL answers
+    fake.write_text(works, encoding="utf-8")
+    step(moved, "open")
+    assert active(moved) == ACTIVE
+
+
+def test_without_postgres_the_way_back_names_the_risk(moved: Server) -> None:
+    step(moved, "check")
+    step(moved, "switch")
+    moved.script(moved.root / "bin/psql", "exit 2")
+    assert "who was revoked" in moved.run("move_sqlite.sh", "back").stderr and active(moved) == {"dashboard.service"}
+    step(moved, "back", "--without-revokes")
+    assert active(moved) == ACTIVE
+
+
 def test_check_needs_the_running_old_version(moved: Server) -> None:
+    template = moved.root / "etc/systemd/system/ads@.service"
+    template.write_text(old_unit(moved), encoding="utf-8")
+    assert "template unit" in moved.run("move_sqlite.sh", "check").stderr
+    template.unlink()
     (moved.root / "proc/77/environ").write_text("DATABASE_URL=x\0", encoding="utf-8")
     assert "no DB_PATH" in moved.run("move_sqlite.sh", "check").stderr
     (moved.root / "active/dashboard.service").unlink()

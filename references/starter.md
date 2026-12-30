@@ -1870,7 +1870,8 @@ def test_restore_check_uses_its_own_database_and_stops_on_errors(server: Server)
     server.sql("INSERT INTO metric_values VALUES (1)", "dashboard")
     assert server.run("restore_check.sh", str(dump)).returncode == 1  # different numbers
     dump.write_bytes(dump.read_bytes()[:-40])
-    assert server.run("restore_check.sh", str(dump)).returncode != 0  # a broken copy
+    broken = server.run("restore_check.sh", str(dump))
+    assert broken.returncode != 0 and "restored:" not in broken.stdout  # stopped at the error, compared nothing
     server.script(server.root / "bin/createdb", "echo 'already exists' >&2; exit 1")
     server.script(server.root / "bin/dropdb", 'echo "$@" >>"$SANDBOX/dropped"')
     assert server.run("restore_check.sh", str(dump)).returncode != 0
@@ -2013,6 +2014,9 @@ echo "127.0.0.1:$port:dashboard:dashboard:$password" >"$work/pgpass"
 chmod 600 "$work/pgpass"
 PGPASSFILE="$work/pgpass" psql -X -q -At -w -h 127.0.0.1 -p "$port" -U dashboard -d dashboard -c 'SELECT 1' >/dev/null \
   || stop "the login with the new password failed, $env_file is unchanged"
+# Backups, the digest and /alerts come over the local socket without a password.
+runuser -u dashboard -- psql -X -q -At -w -d dashboard -c 'SELECT 1' >/dev/null \
+  || stop "the local login without a password (peer, see pg_hba.conf) does not work, $env_file is unchanged"
 
 {
   grep -v '^DATABASE_URL=' "$env_file" || true
@@ -2186,6 +2190,7 @@ Group=dashboard
 Environment=PGCLUSTER=17/main
 # /var/lib/dashboard/backup is created for this user; copy its content off the server with your own tool
 StateDirectory=dashboard dashboard/backup
+StateDirectoryMode=0700
 UMask=0077
 # No password here: over the local socket PostgreSQL lets the system user «dashboard» in as the role «dashboard» (peer).
 # Dump to a temporary name and rename only after success, so a failed run never replaces a good copy.
