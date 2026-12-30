@@ -2,7 +2,7 @@
 
 Это необязательное расширение каркаса из `starter.md`. По умолчанию дашборд открывается только внутри Telegram как мини-приложение. Здесь добавляется второй вход: владелец открывает дашборд в обычном браузере (на компьютере, в ноутбуке), нажимает «Перейти в Telegram», а бот присылает ему **одноразовую ссылку** и **6-значный код**. Пароль не нужен. Нужны ссылка или код: хватает одного.
 
-Код ниже написан на каркасе и проверен тестами на SQLite и на PostgreSQL (в конце файла: что проверено, что нет). Берите его целиком: файлы согласованы между собой.
+Код ниже написан на каркасе и проверен тестами на PostgreSQL (в конце файла: что проверено, что нет). Берите его целиком: файлы согласованы между собой.
 
 ## 1. Когда это нужно
 
@@ -97,25 +97,21 @@ WEB_LOGIN_INTERNAL_URL=http://127.0.0.1:8000
 
 Две новые таблицы. Время в них – секунды Unix (UTC), числом: так срок жизни считается простым сравнением с часами приложения (`app.state.clock`), а тесты подменяют часы. Это отличие от текстовых дат в `database.md`; метрик оно не касается.
 
-Текст SQL один и тот же для SQLite и PostgreSQL, как проверено в тестах: `BIGINT` и `DOUBLE PRECISION` SQLite принимает как `INTEGER` и `REAL` (по правилам сродства типов), а PostgreSQL получает те типы, что нужны (`postgres.md`: `tg_id` – `BIGINT`, дробные – `DOUBLE PRECISION`).
-
-| Колонка | SQLite | PostgreSQL | Смысл |
-|---|---|---|---|
-| `tg_id`, `issued_tg` | `INTEGER` (из `BIGINT`) | `BIGINT` | Telegram-id бывают больше 4 байт |
-| `created`, `expires`, `consumed_at`, `revoked_at` | `REAL` (из `DOUBLE PRECISION`) | `DOUBLE PRECISION` | секунды Unix, UTC |
-| `failed` | `INTEGER` | `INTEGER` | неверные коды |
-| хеши, `ip`, `browser` | `TEXT` | `TEXT` | – |
+| Колонка | Тип | Смысл |
+|---|---|---|
+| `tg_id`, `issued_tg` | `BIGINT` | Telegram-id бывают больше 4 байт |
+| `created`, `expires`, `consumed_at`, `revoked_at` | `DOUBLE PRECISION` | секунды Unix, UTC |
+| `failed` | `INTEGER` | неверные коды |
+| хеши, `ip`, `browser` | `TEXT` | – |
 
 Схема лежит в `app/weblogin.py` (список `SCHEMA`), создаётся при старте приложения, повтор безопасен (`IF NOT EXISTS`). Что хранится:
 
 - `login_attempts`: хеш метки, хеш привязки к браузеру, хеш ссылки, HMAC кода (ключ сервера `WEB_LOGIN_HMAC_KEY` над строкой «хеш метки:код»; ключа в базе нет), кому выдано, срок, счётчик неверных кодов, отметка «использовано». Ни метки, ни токена, ни кода в открытом виде. Токены подтверждения в базе не хранятся вообще.
 - `web_sessions`: хеш токена, кому принадлежит, срок, отметка отзыва.
 
-Если в проекте уже переведено на Postgres по `postgres.md`, отдельных правок не нужно: код пишет через те же `conn.execute(...)` с `?`.
-
 ## 6. Код
 
-Применяйте файлы по порядку. Для правок: найдите блок «Найти» (он встречается в файле один раз) и замените его блоком «Заменить на». Правки подходят и к варианту каркаса на SQLite, и к варианту из `postgres.md`.
+Применяйте файлы по порядку. Для правок: найдите блок «Найти» (он встречается в файле один раз) и замените его блоком «Заменить на». Если дашборд собран на SQLite по старой версии скилла, сначала переведите его на PostgreSQL: `postgres.md`, раздел 7.
 
 ### 6.1. Настройки
 
@@ -206,7 +202,7 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -214,6 +210,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from pydantic import BaseModel, Field
 
 from app import auth
+from app.db import Conn
 from app.settings import Settings
 
 logger = logging.getLogger("dashboard")
@@ -227,7 +224,6 @@ LOOPBACK = frozenset({"127.0.0.1", "::1"})
 NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 TOO_MANY = "Слишком много попыток, подождите 10 минут"
 
-# One text for SQLite and PostgreSQL: BIGINT / DOUBLE PRECISION are INTEGER / REAL to SQLite (type affinity).
 # Times are Unix seconds (UTC), compared with the app clock.
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS login_attempts (
@@ -254,19 +250,9 @@ SCHEMA = [
 ]
 
 
-class Conn(Protocol):
-    """What this module needs from a connection: sqlite3.Connection and app.db.Db (postgres.md) both fit."""
-
-    def execute(self, sql: str, params: tuple[Any, ...] = (), /) -> Any: ...
-
-    def __enter__(self) -> Any: ...
-
-    def __exit__(self, *exc: Any) -> Any: ...
-
-
 def create_tables(conn: Conn) -> None:
     """Create the web-login tables (safe to repeat)."""
-    with conn:
+    with conn.transaction():
         for statement in SCHEMA:
             conn.execute(statement)
 
@@ -371,11 +357,11 @@ class CodeResult:
 def start_attempt(conn: Conn, ip: str, user_agent: str, now: float, ttl: int) -> Started:
     """Store a new attempt (only the hashes of the nonce and of the binding)."""
     nonce, binding = new_token(), new_token()
-    with conn:
-        conn.execute("DELETE FROM login_attempts WHERE expires < ?", (now - 86400,))
-        conn.execute("DELETE FROM web_sessions WHERE expires < ?", (now - 86400,))
+    with conn.transaction():
+        conn.execute("DELETE FROM login_attempts WHERE expires < %s", (now - 86400,))
+        conn.execute("DELETE FROM web_sessions WHERE expires < %s", (now - 86400,))
         conn.execute(
-            "INSERT INTO login_attempts(nonce_hash, binding_hash, ip, browser, created, expires) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO login_attempts(nonce_hash, binding_hash, ip, browser, created, expires) VALUES (%s, %s, %s, %s, %s, %s)",
             (auth.sha256_hex(nonce), auth.sha256_hex(binding), ip, browser_family(user_agent), now, now + ttl))
     return Started(nonce, binding)
 
@@ -389,18 +375,18 @@ def issue(conn: Conn, tg_id: int, now: float, ttl: int, nonce: str | None, key: 
         return Issued("forbidden")
     token = new_token()
     if nonce is None:
-        with conn:
-            conn.execute("UPDATE login_attempts SET consumed_at=? WHERE binding_hash IS NULL AND issued_tg=? "
+        with conn.transaction():
+            conn.execute("UPDATE login_attempts SET consumed_at=%s WHERE binding_hash IS NULL AND issued_tg=%s "
                          "AND consumed_at IS NULL", (now, tg_id))
             conn.execute(
                 "INSERT INTO login_attempts(nonce_hash, binding_hash, ip, browser, created, expires, issued_tg, "
-                "magic_hash) VALUES (?, NULL, 'bot', '/login', ?, ?, ?, ?)",
+                "magic_hash) VALUES (%s, NULL, 'bot', '/login', %s, %s, %s, %s)",
                 (auth.sha256_hex(new_token()), now, now + ttl, tg_id, auth.sha256_hex(token)))
         return Issued("issued", token)
     if not TOKEN_RE.fullmatch(nonce):
         return Issued("unknown")
     nonce_hash, code = auth.sha256_hex(nonce), new_code()
-    row = conn.execute("SELECT issued_tg, consumed_at, expires, ip, browser FROM login_attempts WHERE nonce_hash=?",
+    row = conn.execute("SELECT issued_tg, consumed_at, expires, ip, browser FROM login_attempts WHERE nonce_hash=%s",
                        (nonce_hash,)).fetchone()
     if row is None:
         return Issued("unknown")
@@ -408,11 +394,11 @@ def issue(conn: Conn, tg_id: int, now: float, ttl: int, nonce: str | None, key: 
         return Issued("used")
     if row["expires"] <= now:
         return Issued("expired")
-    with conn:  # the conditions repeat in WHERE: of two concurrent bot calls only one wins
-        changed = conn.execute(
-            "UPDATE login_attempts SET issued_tg=?, code_hash=?, magic_hash=?, expires=? "
-            "WHERE nonce_hash=? AND issued_tg IS NULL AND consumed_at IS NULL AND expires>?",
-            (tg_id, code_hash(key, nonce_hash, code), auth.sha256_hex(token), now + ttl, nonce_hash, now)).rowcount
+    # The conditions repeat in WHERE: of two concurrent bot calls only one wins.
+    changed = conn.execute(
+        "UPDATE login_attempts SET issued_tg=%s, code_hash=%s, magic_hash=%s, expires=%s "
+        "WHERE nonce_hash=%s AND issued_tg IS NULL AND consumed_at IS NULL AND expires>%s",
+        (tg_id, code_hash(key, nonce_hash, code), auth.sha256_hex(token), now + ttl, nonce_hash, now)).rowcount
     if changed != 1:
         return Issued("used")
     return Issued("issued", token, code, row["ip"], row["browser"])
@@ -422,12 +408,11 @@ def consume_magic(conn: Conn, token: str, now: float) -> int | None:
     """Use a one-time link: the id it was issued to, or None (unknown, used, expired, burned)."""
     if not TOKEN_RE.fullmatch(token or ""):
         return None
-    with conn:
-        rows = conn.execute(
-            "UPDATE login_attempts SET consumed_at=? WHERE magic_hash=? AND consumed_at IS NULL "
-            "AND issued_tg IS NOT NULL AND expires>? RETURNING issued_tg",
-            (now, auth.sha256_hex(token), now)).fetchall()
-    return int(rows[0][0]) if rows else None
+    row = conn.execute(
+        "UPDATE login_attempts SET consumed_at=%s WHERE magic_hash=%s AND consumed_at IS NULL "
+        "AND issued_tg IS NOT NULL AND expires>%s RETURNING issued_tg",
+        (now, auth.sha256_hex(token), now)).fetchone()
+    return int(row["issued_tg"]) if row else None
 
 
 def verify_code(conn: Conn, binding: str | None, code: str, now: float, key: str) -> CodeResult:
@@ -436,7 +421,7 @@ def verify_code(conn: Conn, binding: str | None, code: str, now: float, key: str
     if binding and TOKEN_RE.fullmatch(binding):
         row = conn.execute(
             "SELECT nonce_hash, issued_tg, code_hash, expires, failed, consumed_at FROM login_attempts "
-            "WHERE binding_hash=?", (auth.sha256_hex(binding),)).fetchone()
+            "WHERE binding_hash=%s", (auth.sha256_hex(binding),)).fetchone()
     if row is None:
         return CodeResult("none")
     if row["consumed_at"] is not None:
@@ -447,18 +432,17 @@ def verify_code(conn: Conn, binding: str | None, code: str, now: float, key: str
         return CodeResult("not_issued")
     nonce_hash = row["nonce_hash"]
     if hmac.compare_digest(code_hash(key, nonce_hash, code), row["code_hash"] or ""):
-        with conn:
-            changed = conn.execute("UPDATE login_attempts SET consumed_at=? WHERE nonce_hash=? AND consumed_at IS NULL",
-                                   (now, nonce_hash)).rowcount
+        changed = conn.execute("UPDATE login_attempts SET consumed_at=%s WHERE nonce_hash=%s AND consumed_at IS NULL",
+                               (now, nonce_hash)).rowcount
         return CodeResult("ok", int(row["issued_tg"])) if changed == 1 else CodeResult("used")
-    with conn:  # one atomic step: the counter never loses a guess, and the 5th burns the attempt
-        updated = conn.execute(
-            "UPDATE login_attempts SET failed=failed+1, consumed_at=CASE WHEN failed+1>=? THEN ? ELSE consumed_at END "
-            "WHERE nonce_hash=? AND consumed_at IS NULL RETURNING failed",
-            (MAX_CODE_FAILS, now, nonce_hash)).fetchall()
-    if not updated:
+    # One atomic step: the counter never loses a guess, and the 5th burns the attempt.
+    updated = conn.execute(
+        "UPDATE login_attempts SET failed=failed+1, consumed_at=CASE WHEN failed+1>=%s THEN %s ELSE consumed_at END "
+        "WHERE nonce_hash=%s AND consumed_at IS NULL RETURNING failed",
+        (MAX_CODE_FAILS, now, nonce_hash)).fetchone()
+    if updated is None:
         return CodeResult("used")
-    failed = int(updated[0][0])
+    failed = int(updated["failed"])
     if failed >= MAX_CODE_FAILS:
         return CodeResult("burned")
     return CodeResult("wrong", left=MAX_CODE_FAILS - failed)
@@ -469,9 +453,8 @@ def verify_code(conn: Conn, binding: str | None, code: str, now: float, key: str
 def create_session(conn: Conn, tg_id: int, now: float, ttl: int) -> str:
     """A new session: returns the token for the cookie; the database keeps only its sha256."""
     token = new_token()
-    with conn:
-        conn.execute("INSERT INTO web_sessions(token_hash, tg_id, created, expires) VALUES (?,?,?,?)",
-                     (auth.sha256_hex(token), tg_id, now, now + ttl))
+    conn.execute("INSERT INTO web_sessions(token_hash, tg_id, created, expires) VALUES (%s, %s, %s, %s)",
+                 (auth.sha256_hex(token), tg_id, now, now + ttl))
     return token
 
 
@@ -479,24 +462,22 @@ def session_tg(conn: Conn, token: str | None, now: float) -> int | None:
     """The id behind a live session cookie, else None. The allowlist is checked by the caller on every request."""
     if not token or not TOKEN_RE.fullmatch(token):
         return None
-    row = conn.execute("SELECT tg_id FROM web_sessions WHERE token_hash=? AND revoked_at IS NULL AND expires>?",
+    row = conn.execute("SELECT tg_id FROM web_sessions WHERE token_hash=%s AND revoked_at IS NULL AND expires>%s",
                        (auth.sha256_hex(token), now)).fetchone()
-    return int(row[0]) if row else None
+    return int(row["tg_id"]) if row else None
 
 
 def revoke_session(conn: Conn, token: str, now: float) -> None:
     """Close one session (logout)."""
     if TOKEN_RE.fullmatch(token or ""):
-        with conn:
-            conn.execute("UPDATE web_sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL",
-                         (now, auth.sha256_hex(token)))
+        conn.execute("UPDATE web_sessions SET revoked_at=%s WHERE token_hash=%s AND revoked_at IS NULL",
+                     (now, auth.sha256_hex(token)))
 
 
 def revoke_all(conn: Conn, tg_id: int, now: float) -> int:
     """Close every session of one person; returns how many were open."""
-    with conn:
-        return int(conn.execute("UPDATE web_sessions SET revoked_at=? WHERE tg_id=? AND revoked_at IS NULL",
-                                (now, tg_id)).rowcount)
+    return conn.execute("UPDATE web_sessions SET revoked_at=%s WHERE tg_id=%s AND revoked_at IS NULL",
+                        (now, tg_id)).rowcount
 
 
 # ---------- pages ----------
@@ -1087,7 +1068,7 @@ def handle(token: str, update: dict[str, Any], allowed: frozenset[int], public_u
 
 Только после «да» владельца. Службы и порядок те же, что в `starter.md`, раздел 10. Добавляется три вещи.
 
-1. **Настройки.** Допишите переменные из раздела 4 в `/etc/dashboard/backend.env` и `/etc/dashboard/bot.env`. `WEB_LOGIN_INTERNAL_KEY` создайте один раз и положите одинаковым в оба файла, не печатая на экран. `WEB_LOGIN_HMAC_KEY` – другое значение и **только** в `backend.env` (права 640, как у остальных секретов). `PUBLIC_URL` должен совпадать с адресом, с которого владелец открывает страницу входа, (схема, домен и порт): иначе проверка Origin откажет и ему.
+1. **Настройки.** Допишите переменные из раздела 4 в `/etc/dashboard/backend.env` и `/etc/dashboard/bot.env`. `WEB_LOGIN_INTERNAL_KEY` создайте один раз и положите одинаковым в оба файла, не печатая на экран. `WEB_LOGIN_HMAC_KEY` – другое значение и **только** в `backend.env` (права 600). `PUBLIC_URL` должен совпадать с адресом, с которого владелец открывает страницу входа, (схема, домен и порт): иначе проверка Origin откажет и ему.
 2. **Caddy закрывает `/internal` снаружи.** Эти адреса нужны только боту на этом же сервере. Правка в `deploy/Caddyfile`: блок для `/ingest` становится общим.
 
 #### `deploy/Caddyfile` (правка)
@@ -1120,7 +1101,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: https://evil.exampl
 
 ## 8. Тесты
 
-Тест-файл целиком. Он берёт из каркаса `create_app`, `Settings`, `auth`, `bot.bot` и работает на SQLite всегда, а на PostgreSQL – когда задана `TEST_DATABASE_URL` и применён `postgres.md` (иначе строки Postgres помечены «skipped»). Бот в тестах подключён прямо к приложению, поэтому сквозная проверка идёт по настоящему коду обеих сторон.
+Тест-файл целиком. Он берёт из каркаса `create_app`, `Settings`, `auth`, `bot.bot` и фикстуры базы из `tests/conftest.py`. Запуск вместе с тестами каркаса: `bash tools/with_pg.sh venv/bin/python -m pytest`; пропущенных («skipped») быть не должно. Бот в тестах подключён прямо к приложению, поэтому сквозная проверка идёт по настоящему коду обеих сторон.
 
 Что проверяется: старт, выдача и вход по ссылке; вход по коду в привязанном браузере; отказ в чужом браузере; повторное использование; срок жизни; сжигание после 5 неверных кодов; чужой Telegram-id; лимит попыток; выход; закрытые адреса; хеши в базе (код – HMAC с ключом, перебор миллиона простых sha256 ничего не находит); отсутствие секретов в логах; чужой Origin и отсутствие Origin отвергаются и не создают сессию; подтверждение без верного токена подтверждения отвергается (нет поля, чужое поле, нет куки, поле от другой ссылки); при выключенном расширении куки сессии не работает (401, не 500, в том числе на свежей базе); любой неверный `Authorization` даёт 401 и не уступает место куки; короткий или отсутствующий ключ – приложение не запускается.
 
@@ -1136,12 +1117,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
-import os
 import re
-import uuid
-from collections.abc import Iterator
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -1149,7 +1127,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import auth, weblogin
-from app.db import connect
+from app.db import UTC_NOW, Conn, connect
 from app.main import create_app
 from app.settings import Settings, load_settings
 from bot import bot as bot_module
@@ -1183,8 +1161,8 @@ class World:
     def at(self, seconds_after_t0: float) -> None:
         self.app.state.clock = lambda: T0 + seconds_after_t0
 
-    def db(self) -> Any:
-        return connect(self.settings.db_target if hasattr(self.settings, "db_target") else self.settings.db_path)
+    def db(self) -> Conn:
+        return connect(self.settings.database_url)
 
 
 def build(settings: Settings) -> World:
@@ -1193,30 +1171,13 @@ def build(settings: Settings) -> World:
     return World(app, settings, TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)))
 
 
-@pytest.fixture(params=["sqlite", "postgres"])
-def world(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[World]:
-    """A fresh app on each backend. PostgreSQL runs only with TEST_DATABASE_URL (and the postgres.md variant)."""
-    common: dict[str, Any] = {
-        "bot_token": "123456:TEST-TOKEN-NOT-REAL", "session_secret": b"s" * 40, "allowed_tg_ids": frozenset({OWNER}),
-        "tz": ZoneInfo("UTC"), "web_bot_username": BOT_USERNAME, "public_url": PUBLIC, "internal_key": KEY,
-        "web_hmac_key": HMAC_KEY}
-    if request.param == "sqlite":
-        yield build(Settings(db_path=tmp_path / "w.db", **common))
-        return
-    base = os.environ.get("TEST_DATABASE_URL")
-    if not base or "database_url" not in Settings.__dataclass_fields__:
-        pytest.skip("TEST_DATABASE_URL is not set, or the postgres.md variant is not applied")
-    import psycopg
-
-    schema = "t_" + uuid.uuid4().hex[:10]
-    with psycopg.connect(base, autocommit=True) as admin:
-        admin.execute(f"CREATE SCHEMA {schema}")
-        url = base + ("&" if "?" in base else "?") + f"options=-csearch_path%3D{schema}&application_name={schema}"
-        try:
-            yield build(Settings(db_path=None, database_url=url, **common))  # type: ignore[call-arg]
-        finally:
-            admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = %s", (schema,))
-            admin.execute(f"DROP SCHEMA {schema} CASCADE")
+@pytest.fixture()
+def world(pg_url: str) -> World:
+    """A fresh app on an empty database schema."""
+    return build(Settings(
+        bot_token="123456:TEST-TOKEN-NOT-REAL", session_secret=b"s" * 40, allowed_tg_ids=frozenset({OWNER}),
+        database_url=pg_url, tz=ZoneInfo("UTC"), web_bot_username=BOT_USERNAME, public_url=PUBLIC, internal_key=KEY,
+        web_hmac_key=HMAC_KEY))
 
 
 def cookies_of(resp: Any) -> str:
@@ -1384,7 +1345,7 @@ def test_not_allowed_id_gets_nothing(world: World) -> None:
     assert issue(world, nonce, tg_id=STRANGER) == {"status": "forbidden"}
     assert issue(world, None, tg_id=STRANGER) == {"status": "forbidden"}
     conn = world.db()
-    assert conn.execute("SELECT COUNT(*) FROM login_attempts WHERE issued_tg IS NOT NULL").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM login_attempts WHERE issued_tg IS NOT NULL").fetchone()["n"] == 0
     conn.close()
 
 
@@ -1393,8 +1354,7 @@ def test_removed_person_loses_the_web_session_at_once(world: World) -> None:
     issued = issue(world, start(browser))
     assert browser.post("/auth/code", json={"code": issued["code"]}).status_code == 200
     conn = world.db()
-    with conn:
-        conn.execute("UPDATE allowed_users SET revoked_at=datetime('now') WHERE tg_id=?", (OWNER,))
+    conn.execute(f"UPDATE allowed_users SET revoked_at={UTC_NOW} WHERE tg_id=%s", (OWNER,))
     conn.close()
     assert browser.get("/api/summary").status_code == 403
     assert issue(world, None) == {"status": "forbidden"}
@@ -1428,7 +1388,7 @@ def test_logout_and_logout_everywhere(world: World) -> None:
     assert first.get("/api/summary").status_code == 401
     assert second.get("/api/summary").status_code == 200  # logout closes only this session
     conn = world.db()
-    assert conn.execute("SELECT COUNT(*) FROM web_sessions WHERE revoked_at IS NULL").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) AS n FROM web_sessions WHERE revoked_at IS NULL").fetchone()["n"] == 1
     conn.close()
     r = world.bot.post("/internal/sessions/revoke_all", json={"tg_id": OWNER}, headers=KEY_HEADERS)
     assert r.json() == {"revoked": 1}
@@ -1442,7 +1402,7 @@ def test_bot_login_gives_a_link_only_and_a_new_one_cancels_the_old(world: World)
     assert confirm(world.browser(), path_of(first)).status_code == 400  # replaced by the second
     assert confirm(world.browser(), path_of(second)).status_code == 303
     conn = world.db()
-    assert conn.execute("SELECT COUNT(*) FROM login_attempts WHERE code_hash IS NOT NULL").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM login_attempts WHERE code_hash IS NOT NULL").fetchone()["n"] == 0
     conn.close()
 
 
@@ -1477,8 +1437,8 @@ def test_secrets_are_stored_only_as_hashes(world: World) -> None:
     token = path_of(issued).rsplit("/", 1)[1]
     conn = world.db()
     attempt = conn.execute("SELECT * FROM login_attempts").fetchone()
-    stored = conn.execute("SELECT token_hash FROM web_sessions").fetchone()[0]
-    everything = " ".join(str(v) for v in tuple(attempt)) + " " + stored
+    stored = conn.execute("SELECT token_hash FROM web_sessions").fetchone()["token_hash"]
+    everything = " ".join(str(v) for v in attempt.values()) + " " + stored
     conn.close()
     for secret in (nonce, binding, token, session, issued["code"]):
         assert secret and secret not in everything
@@ -1522,8 +1482,8 @@ def test_login_page_is_served(world: World) -> None:
     assert r.headers["referrer-policy"] == "no-referrer"
 
 
-def test_disabled_without_settings(tmp_path: Path) -> None:
-    env = {"BOT_TOKEN": "1:x", "ALLOWED_TG_IDS": "1", "SESSION_SECRET": "s" * 40, "DB_PATH": str(tmp_path / "d.db")}
+def test_disabled_without_settings(pg_url: str) -> None:
+    env = {"BOT_TOKEN": "1:x", "ALLOWED_TG_IDS": "1", "SESSION_SECRET": "s" * 40, "DATABASE_URL": pg_url}
     off = load_settings(env)
     assert not off.web_login_enabled
     client = TestClient(create_app(off))
@@ -1543,7 +1503,7 @@ def test_disabled_without_settings(tmp_path: Path) -> None:
     assert not load_settings({**full, "WEB_LOGIN_INTERNAL_KEY": ""}).web_login_enabled  # no shared key: stays off
 
 
-def test_session_cookie_is_ignored_when_the_extension_is_off(world: World, tmp_path: Path) -> None:
+def test_session_cookie_is_ignored_when_the_extension_is_off(world: World, new_db: Callable[[], str]) -> None:
     browser = world.browser()
     issued = issue(world, start(browser))
     assert browser.post("/auth/code", json={"code": issued["code"]}).status_code == 200
@@ -1557,7 +1517,7 @@ def test_session_cookie_is_ignored_when_the_extension_is_off(world: World, tmp_p
     assert client.get("/api/summary", headers=cookie).status_code == 401
     assert client.get("/api/sections", headers=cookie).status_code == 401
     # a fresh database has no web_sessions table at all: a well-formed cookie is 401, never a 500
-    fresh = Settings(db_path=tmp_path / "fresh.db", bot_token="1:x", session_secret=b"s" * 40,
+    fresh = Settings(database_url=new_db(), bot_token="1:x", session_secret=b"s" * 40,
                      allowed_tg_ids=frozenset({OWNER}), tz=ZoneInfo("UTC"))
     app = create_app(fresh)
     app.state.clock = lambda: T0
@@ -1589,8 +1549,8 @@ def test_cross_origin_posts_are_rejected_and_make_no_session(world: World) -> No
     r = victim.post(path, data={"csrf": field}, headers={"Origin": EVIL}, follow_redirects=False)
     assert r.status_code == 403 and victim.get("/api/summary").status_code == 401
     conn = world.db()
-    assert conn.execute("SELECT COUNT(*) FROM web_sessions").fetchone()[0] == 0
-    assert conn.execute("SELECT COUNT(*) FROM login_attempts WHERE consumed_at IS NOT NULL").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM web_sessions").fetchone()["n"] == 0
+    assert conn.execute("SELECT COUNT(*) AS n FROM login_attempts WHERE consumed_at IS NOT NULL").fetchone()["n"] == 0
     conn.close()
     assert attacker.post(path, data={"csrf": field}, follow_redirects=False).status_code == 303  # the link was not spent
     # Referer is the fallback for a client without Origin; the same address passes
@@ -1703,7 +1663,7 @@ def test_bot_without_web_login_behaves_as_before(sent: list[tuple[str, dict[str,
 - [ ] Лимит попыток по адресу клиента на старт, на неверные коды и на неверные ссылки.
 - [ ] Куки `HttpOnly`, `Secure`, `SameSite=Lax`; куки привязки видна только адресам `/auth/...`.
 - [ ] `/internal/...` – только локальный бот и ключ (проверка и в приложении, и в Caddy); снаружи 404.
-- [ ] Ключ бота и backend – 32+ символов, только в файлах настроек с правами 640.
+- [ ] Ключ бота и backend – 32+ символов, только в файлах настроек с правами 600 или 640.
 - [ ] Allowlist проверяется на каждом запросе и при выдаче: отзыв действует сразу, в том числе на веб-сессии.
 - [ ] В бот приходит «Запрос с: <браузер>, <IP>», чтобы заметить чужую ссылку входа.
 - [ ] В логах нет id, токенов, кодов, ключа (тест это проверяет).
@@ -1731,16 +1691,15 @@ def test_bot_without_web_login_behaves_as_before(sent: list[tuple[str, dict[str,
 
 ## 12. Готовая просьба агенту
 
-> Добавь вход по одноразовой ссылке и коду из Telegram по `references/web-login.md`. Сначала примени правки, потом запусти тесты на SQLite (и на Postgres, если он у нас есть). На сервер не выкладывай: покажи, что нужно выложить, и жди моего «да».
+> Добавь вход по одноразовой ссылке и коду из Telegram по `references/web-login.md`. Сначала примени правки, потом запусти все тесты на временном PostgreSQL (`tools/with_pg.sh`). На сервер не выкладывай: покажи, что нужно выложить, и жди моего «да».
 
 ## 13. Что проверено, что нет
 
 Проверено запуском. Каркас из `starter.md` собран из этого репозитория во временную папку, правки применены из этого файла программой, не вручную; тесты каркаса и новые тесты зелёные:
 
-- SQLite: тесты каркаса и тесты входа;
-- PostgreSQL 17 (временный кластер, вариант каркаса из `postgres.md`): те же тесты, ни один не пропущен;
-- настоящий браузер (Chromium через Playwright, адрес `http://127.0.0.1`, Secure-куки там сохраняются): вход кодом, вход ссылкой с настоящей отправкой формы, выход; форма с другого источника (другой порт) на ту же ссылку получает 403 и сессию не создаёт; со страницей подтверждения `Referrer-Policy: no-referrer` форма владельца тоже отвергается (`Origin: null`), с `same-origin` проходит;
-- ломать код на пробу: подмена условий (ссылка без «использовано», сжигание отключено, проверка локального адреса убрана, проверка allowlist убрана, проверка Origin убрана, проверка токена подтверждения убрана, чтение куки при выключенном расширении, откат к куки при неверном `Authorization`, код снова обычным sha256 и другие) роняет хотя бы один тест.
+- PostgreSQL 17 (временный сервер из `tools/with_pg.sh`): тесты каркаса и тесты входа, ни один не пропущен;
+- настоящий браузер (до перехода каркаса на PostgreSQL, страницы и адреса с тех пор не менялись; Chromium через Playwright, адрес `http://127.0.0.1`, Secure-куки там сохраняются): вход кодом, вход ссылкой с настоящей отправкой формы, выход; форма с другого источника (другой порт) на ту же ссылку получает 403 и сессию не создаёт; со страницей подтверждения `Referrer-Policy: no-referrer` форма владельца тоже отвергается (`Origin: null`), с `same-origin` проходит;
+- ломать код на пробу: подмена условий (ссылка без «использовано», сжигание отключено, проверка локального адреса убрана, проверка allowlist убрана, проверка Origin убрана, проверка токена подтверждения убрана, чтение куки при выключенном расширении, откат к куки при неверном `Authorization`, код снова обычным sha256 и другие) роняет хотя бы один тест. На PostgreSQL повторена проба с многоразовой ссылкой, остальные делались раньше.
 
 Не проверено:
 - настоящий бот в Telegram и настоящий домен: бот в тестах подключён к приложению напрямую, сеть Telegram не использовалась;
