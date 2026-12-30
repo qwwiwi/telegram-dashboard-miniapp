@@ -4,7 +4,7 @@
 
 Файл длинный, потому что в нём весь код. Читайте только нужный раздел: список файлов ниже говорит, что где лежит.
 
-Код: Python 3.12+, FastAPI (веб-фреймворк), SQLite, страница на чистом JavaScript с библиотекой Chart.js для графиков. Комментарии в коде на английском.
+Код: Python 3.12+, FastAPI (веб-фреймворк), PostgreSQL 17 (база данных), страница на чистом JavaScript с библиотекой Chart.js для графиков. Комментарии в коде на английском.
 
 ## 1. Файлы
 
@@ -14,7 +14,7 @@ dashboard/
   app/
     settings.py     настройки из переменных окружения
     metrics.py      каталог метрик, отделы, формулы производных (одно место правды)
-    db.py           схема SQLite, подключение, синхронизация метрик и allowlist
+    db.py           схема PostgreSQL, подключение, синхронизация метрик и allowlist
     auth.py         проверка initData, токен сессии, ключи сборщиков, лимит попыток
     main.py         API: /api/login, /api/summary, /api/department/{name}, /api/sections, /ingest
     keys.py         команда для ключей сборщиков
@@ -23,22 +23,28 @@ dashboard/
     vendor/chart.umd.min.js   библиотека графиков, скачать один раз и закоммитить
   bot/bot.py        бот: кнопка «Открыть дашборд», кнопка меню
   collectors/push_example.py   пример сборщика (+ демо-данные)
+  tools/with_pg.sh             временный PostgreSQL для тестов и демо-экрана: поднять, выполнить команду, удалить
   tools/dev_server.py          экран в обычном браузере с подставным пользователем
-  tests/test_dashboard.py  tests/test_bot.py
-  deploy/           Caddyfile, systemd-службы и таймеры
+  tests/conftest.py  tests/test_dashboard.py  tests/test_bot.py  tests/test_deploy.py
+  deploy/           create_db.sh (роль и база на сервере), restore_check.sh (проверка копии), Caddyfile,
+                    systemd-службы и таймеры
 ```
 
 ## 2. Первый запуск на своём компьютере
+
+Нужны Python 3.12+ и программы PostgreSQL 17. Как поставить PostgreSQL на Ubuntu и Debian – в `postgres.md`, раздел 2; на Mac: `brew install postgresql@17`. Настраивать и запускать его для этого шага не нужно: `tools/with_pg.sh` (раздел 8) сам поднимает отдельный временный сервер, выполняет одну команду и всё за собой удаляет. Другие базы на этом компьютере он не трогает.
 
 ```bash
 python3 -m venv venv && venv/bin/pip install -r requirements-dev.txt
 mkdir -p static/vendor
 curl -L -o static/vendor/chart.umd.min.js https://cdn.jsdelivr.net/npm/chart.js@4.5.1/dist/chart.umd.min.js
-venv/bin/python -m pytest          # all green before anything else
-venv/bin/python tools/dev_server.py   # then open http://127.0.0.1:8765/dev
+bash tools/with_pg.sh venv/bin/python -m pytest              # all green before anything else, 0 skipped
+bash tools/with_pg.sh venv/bin/python tools/dev_server.py    # then open http://127.0.0.1:8765/dev, stop with Ctrl+C
 ```
 
-`tools/dev_server.py` создаёт временную базу `dev.db`, заливает 90 дней демо-цифр через настоящий `/ingest` и открывает страницу с подставным Telegram-пользователем. Его нельзя выкладывать на сервер.
+Запускайте от обычного пользователя, не от root: PostgreSQL от root не стартует. Если программы лежат в необычной папке, укажите её: `PG_BIN=/путь/к/bin bash tools/with_pg.sh ...`.
+
+`tools/dev_server.py` заливает 90 дней демо-цифр через настоящий `/ingest` и открывает страницу с подставным Telegram-пользователем. Его нельзя выкладывать на сервер.
 Предупреждение pytest про `httpx` в новых версиях Starlette безвредно.
 
 ## 3. Настройки (`.env.example`)
@@ -52,7 +58,8 @@ BOT_TOKEN=<<from BotFather>>
 ALLOWED_TG_IDS=111111111
 # Long random string: python -c "import secrets; print(secrets.token_urlsafe(32))"
 SESSION_SECRET=<<random string, 32+ characters>>
-DB_PATH=/var/lib/dashboard/dashboard.db
+# PostgreSQL address, required. On the server deploy/create_db.sh writes this line itself, with a generated password.
+DATABASE_URL=postgresql://dashboard:<<generated password>>@127.0.0.1:5432/dashboard
 # Business timezone: day boundaries of all daily numbers. Set once, never change.
 BUSINESS_TZ=UTC
 CURRENCY=₽
@@ -67,9 +74,7 @@ INGEST_KEY=<<from app.keys create>>
 ```text
 .env
 *.env
-*.db
-*.db-wal
-*.db-shm
+*.dump
 venv/
 __pycache__/
 .pytest_cache/
@@ -80,7 +85,10 @@ __pycache__/
 ```text
 fastapi
 uvicorn[standard]
+psycopg[binary]
 ```
+
+`psycopg` версии 3 – нынешний драйвер PostgreSQL для Python; сборка `[binary]` ставится без компилятора.
 
 `requirements-dev.txt`:
 
@@ -101,8 +109,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
-from pathlib import Path
+from dataclasses import dataclass, field
 from zoneinfo import ZoneInfo
 
 
@@ -113,7 +120,7 @@ class Settings:
     bot_token: str
     session_secret: bytes
     allowed_tg_ids: frozenset[int]
-    db_path: Path
+    database_url: str = field(repr=False)  # postgresql://..., contains the password
     tz: ZoneInfo
     currency: str = "₽"
     init_data_max_age_s: int = 300  # login must follow the Mini App launch within 5 minutes
@@ -127,7 +134,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         RuntimeError: a required variable is missing or malformed. The message names variables, never values.
     """
     env = os.environ if env is None else env
-    required = ("BOT_TOKEN", "ALLOWED_TG_IDS", "SESSION_SECRET", "DB_PATH")
+    required = ("BOT_TOKEN", "ALLOWED_TG_IDS", "SESSION_SECRET", "DATABASE_URL")
     missing = [n for n in required if not env.get(n, "").strip()]
     if missing:
         raise RuntimeError("missing settings: " + ", ".join(missing))
@@ -137,11 +144,13 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         raise RuntimeError("ALLOWED_TG_IDS must be comma-separated integers") from exc
     if len(env["SESSION_SECRET"]) < 32:
         raise RuntimeError("SESSION_SECRET must be at least 32 characters")
+    if not env["DATABASE_URL"].strip().startswith(("postgresql://", "postgres://")):
+        raise RuntimeError("DATABASE_URL must start with postgresql://")
     return Settings(
         bot_token=env["BOT_TOKEN"].strip(),
         session_secret=env["SESSION_SECRET"].encode(),
         allowed_tg_ids=ids,
-        db_path=Path(env["DB_PATH"]),
+        database_url=env["DATABASE_URL"].strip(),
         tz=ZoneInfo(env.get("BUSINESS_TZ", "UTC")),
         currency=env.get("CURRENCY", "₽"),
     )
@@ -222,21 +231,32 @@ SUMMARY_CHART_KEY = "sales.revenue"
 Те же таблицы описаны в `database.md`.
 
 ```python
-"""SQLite access: one short-lived connection per request, WAL mode."""
+"""PostgreSQL access: one short-lived connection per request. The address comes from DATABASE_URL.
+
+Connections are in autocommit mode: a single statement is its own transaction, several statements that belong together
+go inside ``with conn.transaction():``. Do NOT write ``with conn:``: in psycopg that closes the connection at the end.
+"""
 
 from __future__ import annotations
 
-import sqlite3
 from collections.abc import Iterable
-from pathlib import Path
+from typing import Any
+
+import psycopg
+from psycopg.rows import dict_row
 
 from app.metrics import STORED
 
-SCHEMA = """
+Conn = psycopg.Connection[dict[str, Any]]  # rows are dicts: row["key"]
+
+# Days are text 'YYYY-MM-DD' and moments are text 'YYYY-MM-DD HH:MM:SS' in UTC: they compare and sort as they read.
+UTC_NOW = "to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS allowed_users (
-  tg_id INTEGER PRIMARY KEY,
+  tg_id BIGINT PRIMARY KEY,
   name TEXT NOT NULL DEFAULT '',
-  added_at TEXT NOT NULL DEFAULT (datetime('now')),
+  added_at TEXT NOT NULL DEFAULT ({UTC_NOW}),
   revoked_at TEXT
 );
 CREATE TABLE IF NOT EXISTS metric_defs (
@@ -250,23 +270,23 @@ CREATE TABLE IF NOT EXISTS metric_values (
   key TEXT NOT NULL REFERENCES metric_defs(key),
   day TEXT NOT NULL,
   dim TEXT NOT NULL DEFAULT '',
-  value REAL NOT NULL,
+  value DOUBLE PRECISION NOT NULL,
   source TEXT NOT NULL,
-  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT ({UTC_NOW}),
   PRIMARY KEY (key, day, dim)
 );
 CREATE INDEX IF NOT EXISTS metric_values_day ON metric_values(day);
 CREATE TABLE IF NOT EXISTS ingest_keys (
-  id INTEGER PRIMARY KEY,
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   key_hash TEXT NOT NULL UNIQUE,
-  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT ({UTC_NOW}),
   revoked_at TEXT,
   last_used_at TEXT
 );
 CREATE TABLE IF NOT EXISTS ingest_log (
-  id INTEGER PRIMARY KEY,
-  at TEXT NOT NULL DEFAULT (datetime('now')),
+  id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+  at TEXT NOT NULL DEFAULT ({UTC_NOW}),
   key_name TEXT NOT NULL,
   source TEXT NOT NULL,
   rows INTEGER NOT NULL
@@ -274,28 +294,30 @@ CREATE TABLE IF NOT EXISTS ingest_log (
 """
 
 
-def connect(path: Path) -> sqlite3.Connection:
-    """Open the database (creating its folder) with WAL, foreign keys and a busy timeout."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # FastAPI may open and close a request's connection on different threads; one request uses it at a time.
-    conn = sqlite3.connect(path, timeout=5.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+def connect(url: str) -> Conn:
+    """Open one connection.
+
+    Raises:
+        RuntimeError: the address is malformed. The driver's own message may quote the password, so it is not shown.
+    """
+    try:
+        return psycopg.connect(url, autocommit=True, row_factory=dict_row, connect_timeout=5)
+    except psycopg.ProgrammingError:
+        raise RuntimeError("DATABASE_URL is not a valid PostgreSQL address") from None
 
 
-def migrate(conn: sqlite3.Connection, allowed_ids: Iterable[int]) -> None:
+def migrate(conn: Conn, allowed_ids: Iterable[int]) -> None:
     """Create tables, sync metric_defs with app.metrics, add allowlist ids (a revoked id stays revoked)."""
-    conn.executescript(SCHEMA)
-    with conn:
+    with conn.transaction():
+        conn.execute("SELECT pg_advisory_xact_lock(7203391)")  # two processes starting at once do not collide
+        conn.execute(SCHEMA)
         for m in STORED.values():
             conn.execute(
-                "INSERT INTO metric_defs(key, department, title, unit, kind) VALUES (?,?,?,?,?) "
+                "INSERT INTO metric_defs(key, department, title, unit, kind) VALUES (%s, %s, %s, %s, %s) "
                 "ON CONFLICT(key) DO UPDATE SET department=excluded.department, title=excluded.title, "
                 "unit=excluded.unit, kind=excluded.kind", (m.key, m.department, m.title, m.unit, m.kind))
         for tg_id in allowed_ids:
-            conn.execute("INSERT OR IGNORE INTO allowed_users(tg_id) VALUES (?)", (tg_id,))
+            conn.execute("INSERT INTO allowed_users(tg_id) VALUES (%s) ON CONFLICT(tg_id) DO NOTHING", (tg_id,))
 ```
 
 ### `app/auth.py`: проверка initData, сессии, ключи
@@ -311,11 +333,12 @@ import hashlib
 import hmac
 import json
 import secrets
-import sqlite3
 import time
 from collections import defaultdict
 from typing import Any
 from urllib.parse import parse_qsl
+
+from app.db import Conn
 
 MAX_INIT_DATA = 4096
 
@@ -393,9 +416,9 @@ def read_session(secret: bytes, token: str | None, now: float) -> int | None:
     return int(parts[0]) if int(parts[1]) > now else None
 
 
-def is_allowed(conn: sqlite3.Connection, tg_id: int) -> bool:
+def is_allowed(conn: Conn, tg_id: int) -> bool:
     """True when the id is on the allowlist and not revoked. Checked on every request, so a revoke is instant."""
-    row = conn.execute("SELECT 1 FROM allowed_users WHERE tg_id=? AND revoked_at IS NULL", (tg_id,)).fetchone()
+    row = conn.execute("SELECT 1 FROM allowed_users WHERE tg_id=%s AND revoked_at IS NULL", (tg_id,)).fetchone()
     return row is not None
 
 
@@ -409,16 +432,15 @@ def new_ingest_key() -> str:
     return secrets.token_urlsafe(32)
 
 
-def ingest_key_name(conn: sqlite3.Connection, presented: str | None, now_iso: str) -> str | None:
+def ingest_key_name(conn: Conn, presented: str | None, now_iso: str) -> str | None:
     """The name of the active ingest key behind ``presented`` (and stamp its last use), else None."""
     if not presented:
         return None
-    row = conn.execute("SELECT id, name FROM ingest_keys WHERE key_hash=? AND revoked_at IS NULL",
+    row = conn.execute("SELECT id, name FROM ingest_keys WHERE key_hash=%s AND revoked_at IS NULL",
                        (sha256_hex(presented),)).fetchone()
     if row is None:
         return None
-    with conn:
-        conn.execute("UPDATE ingest_keys SET last_used_at=? WHERE id=?", (now_iso, row["id"]))
+    conn.execute("UPDATE ingest_keys SET last_used_at=%s WHERE id=%s", (now_iso, row["id"]))
     return str(row["name"])
 
 
@@ -464,10 +486,9 @@ class FailureLimiter:
 from __future__ import annotations
 
 import logging
-import sqlite3
 import time
 from collections.abc import Iterator
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -478,7 +499,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from app import auth
-from app.db import connect, migrate
+from app.db import UTC_NOW, Conn, connect, migrate
 from app.metrics import BY_KEY, DEPARTMENTS, METRICS, STORED, SUMMARY_CHART_KEY, SUMMARY_KEYS, Metric
 from app.settings import Settings, load_settings
 
@@ -498,7 +519,8 @@ class RowIn(BaseModel):
     key: str = Field(max_length=64)
     day: str = Field(min_length=10, max_length=10)  # YYYY-MM-DD in the business timezone
     value: float = Field(allow_inf_nan=False)
-    dim: str = Field(default="", max_length=64)  # '' = the total; else a breakdown value, e.g. a channel
+    # '' = the total; else a breakdown value, e.g. a channel. PostgreSQL text cannot hold the NUL character.
+    dim: str = Field(default="", max_length=64, pattern=r"^[^\x00]*$")
 
     @field_validator("day")
     @classmethod
@@ -518,8 +540,8 @@ def get_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
-def get_conn(request: Request) -> Iterator[sqlite3.Connection]:
-    conn = connect(request.app.state.settings.db_path)
+def get_conn(request: Request) -> Iterator[Conn]:
+    conn = connect(request.app.state.settings.database_url)
     try:
         yield conn
     finally:
@@ -530,7 +552,7 @@ def now_ts(request: Request) -> float:
     return float(request.app.state.clock())
 
 
-def current_user(request: Request, conn: sqlite3.Connection = Depends(get_conn),
+def current_user(request: Request, conn: Conn = Depends(get_conn),
                  settings: Settings = Depends(get_settings), t: float = Depends(now_ts)) -> int:
     """The Telegram id behind a valid session token that is STILL on the allowlist; 401 / 403 otherwise."""
     tg_id = auth.read_session(settings.session_secret, auth.bearer(request.headers.get("authorization")), t)
@@ -541,10 +563,9 @@ def current_user(request: Request, conn: sqlite3.Connection = Depends(get_conn),
     return tg_id
 
 
-def ingest_key(request: Request, conn: sqlite3.Connection = Depends(get_conn), t: float = Depends(now_ts),
-               settings: Settings = Depends(get_settings)) -> str:
+def ingest_key(request: Request, conn: Conn = Depends(get_conn), t: float = Depends(now_ts)) -> str:
     """The name of the ingest key presented as a Bearer token; 401 when unknown or revoked."""
-    stamp = datetime.fromtimestamp(t, settings.tz).strftime("%Y-%m-%d %H:%M:%S")
+    stamp = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     name = auth.ingest_key_name(conn, auth.bearer(request.headers.get("authorization")), stamp)
     if name is None:
         logger.warning("ingest: bad key")
@@ -567,18 +588,18 @@ def windows(today: date, days: int) -> tuple[tuple[str, str], tuple[str, str]]:
     return (start.isoformat(), end.isoformat()), (prev_start.isoformat(), prev_end.isoformat())
 
 
-def totals(conn: sqlite3.Connection, start: str, end: str) -> dict[str, float | None]:
+def totals(conn: Conn, start: str, end: str) -> dict[str, float | None]:
     """Total per metric over [start, end]: sum / last balance for stored ones, then the derived ratios.
 
     A metric with no rows in the window is None («no data»), never 0.
     """
     out: dict[str, float | None] = {k: None for k in BY_KEY}
     for r in conn.execute("SELECT v.key, SUM(v.value) AS s FROM metric_values v JOIN metric_defs d ON d.key=v.key "
-                          "WHERE v.dim='' AND d.kind='sum' AND v.day BETWEEN ? AND ? GROUP BY v.key", (start, end)):
+                          "WHERE v.dim='' AND d.kind='sum' AND v.day BETWEEN %s AND %s GROUP BY v.key", (start, end)):
         out[r["key"]] = r["s"]
     for r in conn.execute(
             "SELECT v.key, v.value FROM metric_values v JOIN metric_defs d ON d.key=v.key "
-            "JOIN (SELECT key, MAX(day) AS day FROM metric_values WHERE dim='' AND day BETWEEN ? AND ? GROUP BY key) m "
+            "JOIN (SELECT key, MAX(day) AS day FROM metric_values WHERE dim='' AND day BETWEEN %s AND %s GROUP BY key) m "
             "ON m.key=v.key AND m.day=v.day WHERE v.dim='' AND d.kind='balance'", (start, end)):
         out[r["key"]] = r["value"]
     for m in METRICS:
@@ -594,10 +615,10 @@ def card(m: Metric, cur: float | None, prev: float | None) -> dict[str, Any]:
             "delta_pct": delta, "plot": m.kind != "derived"}
 
 
-def series(conn: sqlite3.Connection, key: str, start: str, end: str) -> list[dict[str, Any]]:
+def series(conn: Conn, key: str, start: str, end: str) -> list[dict[str, Any]]:
     """One point per day of [start, end]; a day without data is null (a gap in the chart), never 0."""
     have = {r["day"]: r["value"] for r in conn.execute(
-        "SELECT day, value FROM metric_values WHERE key=? AND dim='' AND day BETWEEN ? AND ?", (key, start, end))}
+        "SELECT day, value FROM metric_values WHERE key=%s AND dim='' AND day BETWEEN %s AND %s", (key, start, end))}
     d, last, points = date.fromisoformat(start), date.fromisoformat(end), []
     while d <= last:
         points.append({"day": d.isoformat(), "value": have.get(d.isoformat())})
@@ -616,7 +637,7 @@ def period_param(days: int = Query(7)) -> int:
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Application factory (uvicorn ``--factory``); tests pass their own settings."""
     settings = settings or load_settings()
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     try:
         migrate(conn, settings.allowed_tg_ids)
     finally:
@@ -644,7 +665,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True}
 
     @app.post("/api/login")
-    def login(body: LoginIn, request: Request, conn: sqlite3.Connection = Depends(get_conn),
+    def login(body: LoginIn, request: Request, conn: Conn = Depends(get_conn),
               s: Settings = Depends(get_settings), t: float = Depends(now_ts)) -> JSONResponse:
         """Exchange Telegram initData for a session token. The browser's own claims are never trusted."""
         client = request.client.host if request.client else "unknown"
@@ -666,7 +687,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/summary")
     def summary(days: int = Depends(period_param), _: int = Depends(current_user),
-                conn: sqlite3.Connection = Depends(get_conn), s: Settings = Depends(get_settings),
+                conn: Conn = Depends(get_conn), s: Settings = Depends(get_settings),
                 t: float = Depends(now_ts)) -> dict[str, Any]:
         (start, end), (pstart, pend) = windows(local_today(s, t), days)
         cur, prev = totals(conn, start, end), totals(conn, pstart, pend)
@@ -678,7 +699,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/department/{name}")
     def department(name: str, days: int = Depends(period_param), _: int = Depends(current_user),
-                   conn: sqlite3.Connection = Depends(get_conn), s: Settings = Depends(get_settings),
+                   conn: Conn = Depends(get_conn), s: Settings = Depends(get_settings),
                    t: float = Depends(now_ts)) -> dict[str, Any]:
         if name not in DEPARTMENTS:
             raise HTTPException(status_code=404)
@@ -688,8 +709,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         breakdown: dict[str, list[dict[str, Any]]] = {}
         for m in mine:
             if m.kind == "sum":
-                rows = conn.execute("SELECT dim, SUM(value) AS s FROM metric_values WHERE key=? AND dim!='' "
-                                    "AND day BETWEEN ? AND ? GROUP BY dim ORDER BY s DESC LIMIT 20",
+                rows = conn.execute("SELECT dim, SUM(value) AS s FROM metric_values WHERE key=%s AND dim!='' "
+                                    "AND day BETWEEN %s AND %s GROUP BY dim ORDER BY s DESC, dim LIMIT 20",
                                     (m.key, start, end)).fetchall()
                 if rows:
                     breakdown[m.key] = [{"dim": r["dim"], "value": r["s"]} for r in rows]
@@ -705,7 +726,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return [{"id": "summary", "title": "Сводка"}] + [{"id": k, "title": v} for k, v in DEPARTMENTS.items()]
 
     @app.post("/ingest")
-    def ingest(body: IngestIn, conn: sqlite3.Connection = Depends(get_conn), key_name: str = Depends(ingest_key),
+    def ingest(body: IngestIn, conn: Conn = Depends(get_conn), key_name: str = Depends(ingest_key),
                s: Settings = Depends(get_settings), t: float = Depends(now_ts)) -> dict[str, int]:
         """Collectors push daily numbers. Re-sending a day replaces its value (idempotent)."""
         today = local_today(s, t)
@@ -718,14 +739,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=422, detail="day out of range")
             if r.value < 0 and m.kind != "balance":
                 raise HTTPException(status_code=422, detail="negative value")
-        with conn:
-            for r in body.rows:
-                conn.execute(
-                    "INSERT INTO metric_values(key, day, dim, value, source) VALUES (?,?,?,?,?) "
-                    "ON CONFLICT(key, day, dim) DO UPDATE SET value=excluded.value, source=excluded.source, "
-                    "updated_at=datetime('now')", (r.key, r.day, r.dim, r.value, body.source))
-            conn.execute("INSERT INTO ingest_log(key_name, source, rows) VALUES (?,?,?)",
-                         (key_name, body.source, len(body.rows)))
+        # One fixed order of rows: two collectors that push the same days at once wait for each other, never deadlock.
+        rows = sorted(body.rows, key=lambda r: (r.key, r.day, r.dim))
+        with conn.transaction(), conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO metric_values(key, day, dim, value, source) VALUES (%s, %s, %s, %s, %s) "
+                "ON CONFLICT(key, day, dim) DO UPDATE SET value=excluded.value, source=excluded.source, "
+                f"updated_at={UTC_NOW}", [(r.key, r.day, r.dim, r.value, body.source) for r in rows])
+            cur.execute("INSERT INTO ingest_log(key_name, source, rows) VALUES (%s, %s, %s)",
+                        (key_name, body.source, len(rows)))
         return {"stored": len(body.rows)}
 
     @app.get("/")
@@ -749,25 +771,23 @@ from __future__ import annotations
 import sys
 
 from app.auth import new_ingest_key, sha256_hex
-from app.db import connect, migrate
+from app.db import UTC_NOW, connect, migrate
 from app.settings import load_settings
 
 
 def main(argv: list[str]) -> int:
     """Run the command; returns a process exit code."""
     settings = load_settings()
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     migrate(conn, settings.allowed_tg_ids)
     cmd = argv[0] if argv else ""
     if cmd == "create" and len(argv) == 2:
         key = new_ingest_key()
-        with conn:
-            conn.execute("INSERT INTO ingest_keys(name, key_hash) VALUES (?, ?)", (argv[1], sha256_hex(key)))
+        conn.execute("INSERT INTO ingest_keys(name, key_hash) VALUES (%s, %s)", (argv[1], sha256_hex(key)))
         print(f"Key for «{argv[1]}» (shown once, put it into the collector's env file):\n{key}")
     elif cmd == "revoke" and len(argv) == 2:
-        with conn:
-            n = conn.execute("UPDATE ingest_keys SET revoked_at=datetime('now') WHERE name=? AND revoked_at IS NULL",
-                             (argv[1],)).rowcount
+        n = conn.execute(f"UPDATE ingest_keys SET revoked_at={UTC_NOW} WHERE name=%s AND revoked_at IS NULL",
+                         (argv[1],)).rowcount
         print("revoked" if n else "no active key with this name")
     elif cmd == "list":
         for r in conn.execute("SELECT name, created_at, revoked_at, last_used_at FROM ingest_keys ORDER BY id"):
@@ -775,6 +795,7 @@ def main(argv: list[str]) -> int:
     else:
         print(__doc__)
         return 2
+    conn.close()
     return 0
 
 
@@ -961,15 +982,15 @@ start();
 
 Мини-приложение открывается двумя способами, и оба нужны:
 - **кнопка под сообщением** (`web_app` в inline-клавиатуре): бот присылает её на `/start`;
-- **кнопка меню** рядом с полем ввода: `python bot/bot.py set-menu` вызывает метод Bot API `setChatMenuButton` для каждого id из списка. То же можно сделать в BotFather (раздел настроек бота, пункт про кнопку меню; названия пунктов в BotFather могут отличаться).
+- **кнопка меню** рядом с полем ввода: `python -m bot.bot set-menu` вызывает метод Bot API `setChatMenuButton` для каждого id из списка. То же можно сделать в BotFather (раздел настроек бота, пункт про кнопку меню; названия пунктов в BotFather могут отличаться).
 
 Адрес мини-приложения должен быть HTTPS.
 
 ```python
 """The bot: answers /start with a button that opens the Mini App, for allowlisted people only.
 
-Run:  python bot/bot.py            (long polling, keep it running as a service)
-      python bot/bot.py set-menu   (one-off: puts the «Дашборд» button next to the message field of each allowed chat)
+Run:  python -m bot.bot            (from the project folder; long polling, keep it running as a service)
+      python -m bot.bot set-menu   (one-off: puts the «Дашборд» button next to the message field of each allowed chat)
 Environment: BOT_TOKEN, ALLOWED_TG_IDS, PUBLIC_URL (https://..., the address where the dashboard is served).
 Only the standard library is used. The token is part of the Bot API URL and is never logged.
 """
@@ -1183,17 +1204,69 @@ if __name__ == "__main__":
     sys.exit(main())
 ```
 
-## 8. Экран без Telegram: `tools/dev_server.py`
+## 8. Временная база и экран без Telegram
+
+### `tools/with_pg.sh`
+
+Поднимает отдельный PostgreSQL во временной папке, передаёт его адрес команде в `TEST_DATABASE_URL` и после команды всё удаляет. Сетевой порт не открывается: сервер доступен только через сокет в этой папке. Рабочая переменная `DATABASE_URL` тестами и демо-экраном не читается, поэтому задеть рабочую базу они не могут.
+
+```bash
+#!/usr/bin/env bash
+# DEV ONLY: run one command with a throwaway PostgreSQL, then stop the server and delete its files.
+#   bash tools/with_pg.sh venv/bin/python -m pytest
+# The server lives in a new temporary folder, opens no network port (a private unix socket only) and never touches
+# another PostgreSQL on this computer. Run as an ordinary user: PostgreSQL refuses to start as root.
+set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+  echo "usage: bash tools/with_pg.sh <command> [arguments]" >&2
+  exit 2
+fi
+
+bin=""
+for dir in "${PG_BIN:-}" /usr/lib/postgresql/17/bin /opt/homebrew/opt/postgresql@17/bin /usr/local/opt/postgresql@17/bin; do
+  if [[ -n "$dir" && -x "$dir/initdb" ]]; then
+    bin="$dir"
+    break
+  fi
+done
+if [[ -z "$bin" ]]; then
+  echo "PostgreSQL 17 is not found: install it (references/postgres.md, section 2) or set PG_BIN" >&2
+  exit 2
+fi
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/dashpg.XXXXXX")"
+cleanup() {
+  "$bin/pg_ctl" -D "$tmp/data" -m immediate -w stop >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+"$bin/initdb" -D "$tmp/data" -U postgres --auth=trust --encoding=UTF8 --locale=C --no-sync >"$tmp/initdb.log" 2>&1 \
+  || { cat "$tmp/initdb.log" >&2; exit 1; }
+# LC_ALL=C: on a Mac without a configured locale the server would refuse to start.
+LC_ALL=C "$bin/pg_ctl" -D "$tmp/data" -w -l "$tmp/server.log" \
+  -o "-c listen_addresses='' -c unix_socket_directories='$tmp' -c fsync=off" start >/dev/null \
+  || { cat "$tmp/server.log" >&2; exit 1; }
+
+export PG_BIN="$bin" TEST_DATABASE_URL="postgresql:///postgres?host=$tmp&user=postgres"
+"$@"
+```
+
+### `tools/dev_server.py`
 
 ```python
 """DEV ONLY: open the dashboard in an ordinary browser with a FAKE Telegram user and demo numbers.
 
-Run from the project folder:  python tools/dev_server.py   then open http://127.0.0.1:8765/dev
-It uses a throwaway database (dev.db) and a fake bot token, listens on 127.0.0.1 only, and must never be deployed.
+Run from the project folder:  bash tools/with_pg.sh venv/bin/python tools/dev_server.py
+then open http://127.0.0.1:8765/dev
+It uses the throwaway database of TEST_DATABASE_URL (its own schema «dashboard_dev», recreated at every start) and a fake
+bot token, listens on 127.0.0.1 only, and must never be deployed.
 """
 
 from __future__ import annotations
 
+import os
 import random
 import sys
 import time
@@ -1209,7 +1282,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "collectors")]
 
 from app import auth  # noqa: E402
-from app.db import connect, migrate  # noqa: E402
+from app.db import connect  # noqa: E402
 from app.main import STATIC, create_app  # noqa: E402
 from app.settings import Settings  # noqa: E402
 from push_example import demo_rows  # noqa: E402
@@ -1220,16 +1293,20 @@ FAKE_TOKEN, FAKE_USER = "123456:DEV-ONLY-FAKE-TOKEN", 1
 
 def main() -> None:
     """Create the app, fill it with demo data through the real /ingest, serve /dev."""
-    db = ROOT / "dev.db"
-    db.unlink(missing_ok=True)
+    base = os.environ.get("TEST_DATABASE_URL", "")
+    if not base:
+        sys.exit("TEST_DATABASE_URL is not set: run this through tools/with_pg.sh")
+    admin = connect(base)
+    admin.execute("DROP SCHEMA IF EXISTS dashboard_dev CASCADE")
+    admin.execute("CREATE SCHEMA dashboard_dev")
+    admin.close()
+    url = base + ("&" if "?" in base else "?") + "options=-csearch_path%3Ddashboard_dev"
     settings = Settings(bot_token=FAKE_TOKEN, session_secret=b"d" * 40, allowed_tg_ids=frozenset({FAKE_USER}),
-                        db_path=db, tz=ZoneInfo("UTC"), init_data_max_age_s=86400)
+                        database_url=url, tz=ZoneInfo("UTC"), init_data_max_age_s=86400)
     app = create_app(settings)
     key = auth.new_ingest_key()
-    conn = connect(db)
-    migrate(conn, settings.allowed_tg_ids)
-    with conn:
-        conn.execute("INSERT INTO ingest_keys(name, key_hash) VALUES ('dev', ?)", (auth.sha256_hex(key),))
+    conn = connect(url)
+    conn.execute("INSERT INTO ingest_keys(name, key_hash) VALUES ('dev', %s)", (auth.sha256_hex(key),))
     conn.close()
     rng, today = random.Random(1), date.today()
     rows = [r for i in range(1, 91) for r in demo_rows(today - timedelta(days=i), rng)]
@@ -1255,6 +1332,53 @@ if __name__ == "__main__":
 
 Подпись initData в тестах собрана вручную по описанию Telegram, независимо от кода проверки. Перед тем как верить тестам, один раз сломайте проверку подписи (например, замените условие на `if False:`): хотя бы один тест обязан упасть.
 
+Тесты идут на настоящем PostgreSQL: `bash tools/with_pg.sh venv/bin/python -m pytest`. Каждый тест получает свою пустую схему `t_...` и удаляет её. Без `TEST_DATABASE_URL` тесты базы не пропускаются, а падают с понятным сообщением: зелёный прогон всегда означает, что база проверена.
+
+### `tests/conftest.py`
+
+```python
+"""Shared fixtures: every test gets its own empty schema in the PostgreSQL of TEST_DATABASE_URL."""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Callable, Iterator
+
+import psycopg
+import pytest
+
+
+@pytest.fixture()
+def new_db() -> Iterator[Callable[[], str]]:
+    """A factory: each call makes a fresh empty schema and returns the database address that opens it."""
+    base = os.environ.get("TEST_DATABASE_URL", "")
+    if not base:
+        pytest.fail("TEST_DATABASE_URL is not set: run the tests through tools/with_pg.sh", pytrace=False)
+    schemas: list[str] = []
+    with psycopg.connect(base, autocommit=True) as admin:
+
+        def make() -> str:
+            schema = "t_" + uuid.uuid4().hex[:10]
+            admin.execute(f"CREATE SCHEMA {schema}")
+            schemas.append(schema)
+            sep = "&" if "?" in base else "?"
+            return f"{base}{sep}options=-csearch_path%3D{schema}&application_name={schema}"
+
+        try:
+            yield make
+        finally:  # close the sessions a test left open, or DROP SCHEMA waits for them forever
+            for schema in schemas:
+                admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = %s", (schema,))
+                admin.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+@pytest.fixture()
+def pg_url(new_db: Callable[[], str]) -> str:
+    """The address of one fresh empty schema."""
+    return new_db()
+```
+
 ### `tests/test_dashboard.py`
 
 ```python
@@ -1266,7 +1390,7 @@ import hashlib
 import hmac
 import json
 import time
-from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -1275,9 +1399,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import auth
-from app.db import connect
+from app.db import UTC_NOW, connect
 from app.main import create_app
-from app.settings import Settings
+from app.settings import Settings, load_settings
 
 BOT_TOKEN = "123456:TEST-TOKEN-NOT-REAL"
 OWNER = 111
@@ -1295,9 +1419,9 @@ def sign_init_data(user_id: int, auth_date: int, token: str = BOT_TOKEN, extra: 
 
 
 @pytest.fixture()
-def env(tmp_path: Path) -> tuple[TestClient, Settings]:
+def env(pg_url: str) -> tuple[TestClient, Settings]:
     settings = Settings(bot_token=BOT_TOKEN, session_secret=b"s" * 40, allowed_tg_ids=frozenset({OWNER}),
-                        db_path=tmp_path / "t.db", tz=ZoneInfo("UTC"))
+                        database_url=pg_url, tz=ZoneInfo("UTC"))
     app = create_app(settings)
     return TestClient(app), settings
 
@@ -1310,9 +1434,8 @@ def login(client: TestClient, user_id: int = OWNER) -> str:
 
 def make_key(settings: Settings, name: str = "test") -> str:
     key = auth.new_ingest_key()
-    conn = connect(settings.db_path)
-    with conn:
-        conn.execute("INSERT INTO ingest_keys(name, key_hash) VALUES (?,?)", (name, auth.sha256_hex(key)))
+    conn = connect(settings.database_url)
+    conn.execute("INSERT INTO ingest_keys(name, key_hash) VALUES (%s, %s)", (name, auth.sha256_hex(key)))
     conn.close()
     return key
 
@@ -1367,9 +1490,8 @@ def test_login_flow_and_allowlist(env: tuple[TestClient, Settings]) -> None:
 def test_revoked_user_loses_access_at_once(env: tuple[TestClient, Settings]) -> None:
     client, settings = env
     token = login(client)
-    conn = connect(settings.db_path)
-    with conn:
-        conn.execute("UPDATE allowed_users SET revoked_at=datetime('now') WHERE tg_id=?", (OWNER,))
+    conn = connect(settings.database_url)
+    conn.execute(f"UPDATE allowed_users SET revoked_at={UTC_NOW} WHERE tg_id=%s", (OWNER,))
     conn.close()
     assert client.get("/api/summary", headers={"Authorization": f"Bearer {token}"}).status_code == 403
 
@@ -1396,9 +1518,21 @@ def test_ingest_needs_a_known_key(env: tuple[TestClient, Settings]) -> None:
     body["rows"][0]["day"] = day
     ok = client.post("/ingest", json=body, headers={"Authorization": f"Bearer {key}"})
     assert ok.status_code == 200 and ok.json() == {"stored": 1}
-    conn = connect(settings.db_path)
-    stored = conn.execute("SELECT key_hash FROM ingest_keys").fetchone()[0]
+    conn = connect(settings.database_url)
+    stored = conn.execute("SELECT key_hash FROM ingest_keys").fetchone()["key_hash"]
     assert stored == auth.sha256_hex(key) and key not in stored  # only the hash is kept
+
+
+def test_key_stamps_are_utc(pg_url: str) -> None:
+    settings = Settings(bot_token=BOT_TOKEN, session_secret=b"s" * 40, allowed_tg_ids=frozenset({OWNER}),
+                        database_url=pg_url, tz=ZoneInfo("Asia/Tokyo"))
+    app = create_app(settings)
+    app.state.clock = lambda: 1_790_730_000.0  # 2026-09-30 01:00:00 UTC
+    headers = {"Authorization": f"Bearer {make_key(settings)}"}
+    assert TestClient(app).post("/ingest", json={"source": "t", "rows": []}, headers=headers).status_code == 200
+    conn = connect(pg_url)
+    assert conn.execute("SELECT last_used_at AS at FROM ingest_keys").fetchone() == {"at": "2026-09-30 01:00:00"}
+    conn.close()
 
 
 def test_ingest_is_idempotent_and_validated(env: tuple[TestClient, Settings]) -> None:
@@ -1411,9 +1545,9 @@ def test_ingest_is_idempotent_and_validated(env: tuple[TestClient, Settings]) ->
 
     assert push([{"key": "sales.deals", "day": day, "value": 3}]) == 200
     assert push([{"key": "sales.deals", "day": day, "value": 5}]) == 200  # same day again: replaced
-    conn = connect(settings.db_path)
+    conn = connect(settings.database_url)
     rows = conn.execute("SELECT value FROM metric_values WHERE key='sales.deals'").fetchall()
-    assert [r[0] for r in rows] == [5.0]
+    assert [r["value"] for r in rows] == [5.0]
     assert push([{"key": "sales.nope", "day": day, "value": 1}]) == 422  # unknown metric
     assert push([{"key": "sales.deals", "day": "2999-01-01", "value": 1}]) == 422  # future day
     assert push([{"key": "sales.deals", "day": "2020-02-30", "value": 1}]) == 422  # not a date
@@ -1421,7 +1555,7 @@ def test_ingest_is_idempotent_and_validated(env: tuple[TestClient, Settings]) ->
     assert push([{"key": "finance.cash_balance", "day": day, "value": -50}]) == 200  # a balance may be negative
     assert client.post("/ingest", json={"source": "t", "rows": [{"key": "sales.deals", "day": day, "value": "NaN"}]},
                        headers=h).status_code == 422
-    assert conn.execute("SELECT COUNT(*) FROM ingest_log").fetchone()[0] == 3
+    assert conn.execute("SELECT COUNT(*) AS n FROM ingest_log").fetchone()["n"] == 3
 
 
 def test_summary_and_department_numbers(env: tuple[TestClient, Settings]) -> None:
@@ -1474,6 +1608,54 @@ def test_index_and_headers(env: tuple[TestClient, Settings]) -> None:
     assert client.get("/healthz").json() == {"ok": True}
     assert "Cache-Control" in client.get("/").headers
     assert client.get("/api/summary").headers["cache-control"] == "no-store"
+
+
+def test_database_url_is_required_and_never_shown() -> None:
+    full = {"BOT_TOKEN": BOT_TOKEN, "ALLOWED_TG_IDS": "111", "SESSION_SECRET": "s" * 40,
+            "DATABASE_URL": "postgresql://dashboard:SECRET-PW@127.0.0.1:5432/dashboard"}
+    assert "SECRET-PW" not in repr(load_settings(full))
+    with pytest.raises(RuntimeError, match="missing settings: DATABASE_URL"):
+        load_settings({**full, "DATABASE_URL": " "})
+    with pytest.raises(RuntimeError, match="must start with postgresql://") as other:
+        load_settings({**full, "DATABASE_URL": "mysql://u:SECRET-PW@h/db"})
+    with pytest.raises(RuntimeError, match="not a valid PostgreSQL address") as broken:
+        connect("postgresql://dashboard:SECRET%PW@127.0.0.1/dashboard")  # the driver quotes the bad part of the address
+    assert "SECRET" not in str(other.value) + str(broken.value)
+
+
+def test_storage_precision_large_ids_and_rollback(env: tuple[TestClient, Settings]) -> None:
+    client, settings = env
+    big_id = 5_000_000_000  # a real Telegram id can be this large: a 4-byte INTEGER would overflow
+    conn = connect(settings.database_url)
+    conn.execute("INSERT INTO allowed_users(tg_id) VALUES (%s)", (big_id,))
+    assert client.post("/api/login", json={"init_data": sign_init_data(big_id, int(time.time()))}).status_code == 200
+    h = {"Authorization": f"Bearer {make_key(settings)}"}
+    row = {"key": "sales.revenue", "day": time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400)), "value": 1234567.891}
+    assert client.post("/ingest", json={"source": "t", "rows": [{**row, "dim": "сайт"}, row]}, headers=h).status_code == 200
+    assert client.post("/ingest", json={"source": "t", "rows": [{**row, "dim": "a\x00b"}]}, headers=h).status_code == 422
+    query = "SELECT dim, value, updated_at FROM metric_values WHERE key='sales.revenue' ORDER BY dim"
+    stored = conn.execute(query).fetchall()
+    assert [(r["dim"], r["value"]) for r in stored] == [("", 1234567.891), ("сайт", 1234567.891)]  # not cut to 4 bytes
+    assert len(stored[0]["updated_at"]) == 19  # 'YYYY-MM-DD HH:MM:SS'
+    with pytest.raises(RuntimeError, match="boom"):
+        with conn.transaction():
+            conn.execute("UPDATE metric_values SET value=0")
+            raise RuntimeError("boom")
+    assert conn.execute(query).fetchall() == stored  # rolled back, and the connection still works
+    conn.close()
+
+
+def test_two_collectors_pushing_the_same_days_do_not_deadlock(env: tuple[TestClient, Settings]) -> None:
+    client, settings = env
+    h = {"Authorization": f"Bearer {make_key(settings)}"}
+    days = [time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400 * i)) for i in range(1, 301)]
+    rows = [{"key": k, "day": d, "value": 1} for d in days for k in ("sales.deals", "sales.revenue", "marketing.leads")]
+
+    def push(batch: list[dict[str, object]]) -> int:
+        return client.post("/ingest", json={"source": "t", "rows": batch}, headers=h).status_code
+
+    with ThreadPoolExecutor(4) as pool:
+        assert set(pool.map(push, [rows, rows[::-1]] * 6)) == {200}
 ```
 
 ### `tests/test_bot.py`
@@ -1525,36 +1707,427 @@ def test_menu_button_is_a_web_app(sent: list[tuple[str, dict[str, Any]]]) -> Non
     assert body["menu_button"]["type"] == "web_app" and body["menu_button"]["web_app"]["url"] == URL
 ```
 
+### `tests/test_deploy.py`
+
+Проверяет серверные скрипты из `deploy/` на временной базе. Папки `/etc`, `/opt`, права root и systemd в нём подставные, поэтому тест безопасен на любом компьютере.
+
+```python
+"""The server scripts of deploy/ in a sandbox: a real PostgreSQL, but /etc, /opt, root and systemd are replaced."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+
+import psycopg
+import pytest
+from psycopg import conninfo
+
+ROOT = Path(__file__).resolve().parent.parent
+# Commands that need root or systemd. «runuser -u NAME -- command» runs the command as the PostgreSQL role NAME.
+FAKES = {
+    "id": "echo 0",
+    "chown": "exit 0",
+    "flock": "exit 0",
+    "sleep": "exit 0",
+    "tac": "exec sed '1!G;h;$!d' \"$@\"",
+    "runuser": 'user="$2"; shift 3; PGUSER="$user" exec "$@"',
+    "systemctl": """
+last="${*: -1}"
+case "$last" in *.*) unit="$SANDBOX/active/$last" ;; *) unit="$SANDBOX/active/$last.service" ;; esac
+case "$1" in
+  start) [ -e "$SANDBOX/etc/systemd/system/${unit##*/}.d/zz-dashboard-move.conf" ] || touch "$unit" ;;  # held units do not start
+  stop) rm -f "$unit" ;;
+  show) echo 77 ;;
+  is-active)
+    if [ -e "$unit" ]; then answer=active; else answer=inactive; fi
+    [ "$2" = --quiet ] || echo "$answer"
+    [ "$answer" = active ] ;;
+esac""",
+}
+# create_db.sh logs in over 127.0.0.1; the throwaway server has only a socket, so psql loses -h and -p here.
+NO_NETWORK = 'a=(); while [ $# -gt 0 ]; do case "$1" in -h|-p) shift 2 ;; *) a+=("$1"); shift ;; esac; done; set -- "${a[@]}"'
+
+
+class Server:
+    """A folder that plays the server's root, and a PATH where the dangerous commands are replaced."""
+
+    def __init__(self, root: Path, base: str) -> None:
+        self.root, self.base = root, base
+        self.address = conninfo.conninfo_to_dict(base)
+        bin_dir = root / "bin"
+        for folder in (bin_dir, root / "active", root / "etc/dashboard", root / "opt", root / "root", root / "var/tmp"):
+            folder.mkdir(parents=True)
+        for name, body in FAKES.items():
+            self.script(bin_dir / name, body)
+        real = Path(os.environ["PG_BIN"])
+        for name in ("psql", "createdb", "dropdb", "pg_restore", "pg_dump"):  # always the throwaway server
+            self.script(bin_dir / name, f'export PGHOST="{self.address["host"]}"\n{NO_NETWORK if name == "psql" else ""}\n'
+                                        f'exec "{real / name}" "$@"')
+        self.env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "SANDBOX": str(root)}
+
+    @staticmethod
+    def script(path: Path, body: str) -> None:
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def run(self, name: str, *args: str) -> subprocess.CompletedProcess[str]:
+        """Run a script of deploy/ with every absolute server path moved into the sandbox."""
+        text = (ROOT / "deploy" / name).read_text(encoding="utf-8")
+        for top in ("/etc/", "/opt/", "/root/", "/var/", "/proc/"):
+            text = text.replace(top, f"{self.root}{top}")
+        path = self.root / name
+        path.write_text(text, encoding="utf-8")
+        return subprocess.run(["bash", str(path), *args], env=self.env, capture_output=True, text=True, timeout=120)
+
+    def sql(self, query: str, db: str = "postgres") -> list[tuple[object, ...]]:
+        with psycopg.connect(conninfo.make_conninfo(self.base, dbname=db), autocommit=True) as conn:
+            cur = conn.execute(query)
+            return cur.fetchall() if cur.description else []
+
+    def databases(self) -> set[object]:
+        return {r[0] for r in self.sql("SELECT datname FROM pg_database")}
+
+
+@pytest.fixture()
+def server() -> Iterator[Server]:
+    base = os.environ.get("TEST_DATABASE_URL", "")
+    if not base or not os.environ.get("PG_BIN"):
+        pytest.fail("run the tests through tools/with_pg.sh", pytrace=False)
+    root = Path(tempfile.mkdtemp(prefix="dash", dir="/tmp")).resolve()  # short: a unix socket path has a length limit
+    made = Server(root, base)
+    names = "SELECT datname FROM pg_database WHERE datname LIKE 'dashboard%' UNION SELECT rolname FROM pg_roles WHERE rolname='dashboard'"
+    assert made.sql(names) == [], "not a throwaway PostgreSQL"
+    try:
+        yield made
+    finally:
+        for name in made.databases():
+            if str(name).startswith("dashboard"):
+                made.sql(f'DROP DATABASE "{name}" WITH (FORCE)')
+        made.sql("DROP ROLE IF EXISTS dashboard")
+        shutil.rmtree(root)
+
+
+def settings(server: Server) -> Path:
+    path = server.root / "etc/dashboard/backend.env"
+    path.write_text("BOT_TOKEN=1:x\nCURRENCY=₽\n", encoding="utf-8")
+    return path
+
+
+def test_create_db_makes_its_own_role_and_database(server: Server) -> None:
+    env_file = settings(server)
+    done = server.run("create_db.sh")
+    assert done.returncode == 0, done.stderr
+    lines = env_file.read_text(encoding="utf-8").splitlines()
+    assert lines[:2] == ["BOT_TOKEN=1:x", "CURRENCY=₽"] and lines[2].startswith("DATABASE_URL=postgresql://dashboard:")
+    password = lines[2].split(":")[2].split("@")[0]
+    assert env_file.stat().st_mode & 0o777 == 0o600 and len(password) == 48
+    assert password not in done.stdout + done.stderr
+    assert server.sql("SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname='dashboard'") == [(False,) * 3]
+    assert server.run("create_db.sh").returncode == 0 and env_file.read_text(encoding="utf-8").splitlines() == lines  # repeat
+    before = server.sql("SELECT rolpassword FROM pg_authid WHERE rolname='dashboard'")
+    changed = server.run("create_db.sh", "--new-password")
+    assert changed.returncode == 0, changed.stderr
+    assert password not in env_file.read_text(encoding="utf-8")
+    assert server.sql("SELECT rolpassword FROM pg_authid WHERE rolname='dashboard'") != before
+    assert [p.name for p in env_file.parent.iterdir()] == ["backend.env"]  # no temporary files with the password
+
+
+@pytest.mark.parametrize("taken", ["CREATE ROLE dashboard LOGIN PASSWORD 'theirs'", "CREATE DATABASE dashboard"])
+def test_create_db_never_touches_a_foreign_role_or_database(server: Server, taken: str) -> None:
+    env_file = settings(server)
+    server.sql(taken)
+    state = ("SELECT (SELECT rolpassword FROM pg_authid WHERE rolname='dashboard'), "
+             "(SELECT datacl::text FROM pg_database WHERE datname='dashboard'), "
+             "(SELECT count(*) FROM pg_roles WHERE rolname='dashboard'), (SELECT count(*) FROM pg_database WHERE datname='dashboard')")
+    before = server.sql(state)
+    done = server.run("create_db.sh")
+    assert done.returncode != 0 and "STOP" in done.stderr
+    assert server.sql(state) == before and "DATABASE_URL" not in env_file.read_text(encoding="utf-8")
+    assert server.run("create_db.sh", "--new-password").returncode != 0 and server.sql(state) == before
+
+
+def test_create_db_undoes_its_own_half_done_work(server: Server) -> None:
+    settings(server)
+    server.script(server.root / "bin/mv", "exit 1")  # a failure after the role and the database were made
+    assert server.run("create_db.sh").returncode != 0
+    assert "dashboard" not in server.databases() and server.sql("SELECT 1 FROM pg_roles WHERE rolname='dashboard'") == []
+
+
+def test_a_failed_new_password_leaves_the_old_one_working(server: Server) -> None:
+    env_file = settings(server)
+    assert server.run("create_db.sh").returncode == 0
+    text = env_file.read_text(encoding="utf-8")
+    verifier = "SELECT rolpassword FROM pg_authid WHERE rolname='dashboard'"
+    before = server.sql(verifier)
+    psql = (server.root / "bin/psql").read_text(encoding="utf-8")
+    for name, body in (("mv", "exit 1"), ("chown", "exit 1"),  # the settings file cannot be written
+                       ("psql", psql.replace("exec ", '[ "$PGUSER" != dashboard ] || exit 2\nexec '))):  # no login over the socket
+        real = (server.root / "bin" / name).read_text(encoding="utf-8") if (server.root / "bin" / name).exists() else None
+        server.script(server.root / "bin" / name, body)
+        failed = server.run("create_db.sh", "--new-password")
+        assert failed.returncode != 0 and ("old password" in failed.stderr) == (name == "mv")  # the others stop before any change
+        assert server.sql(verifier) == before and env_file.read_text(encoding="utf-8") == text, name
+        (server.root / "bin" / name).unlink()
+        if real is not None:
+            server.script(server.root / "bin" / name, real)
+    server.sql("ALTER DATABASE dashboard OWNER TO postgres")  # somebody else's database behind the same name
+    refused = server.run("create_db.sh", "--new-password")
+    assert "nothing proves" in refused.stderr and server.sql(verifier) == before
+
+
+def test_restore_check_uses_its_own_database_and_stops_on_errors(server: Server) -> None:
+    settings(server)
+    assert server.run("create_db.sh").returncode == 0
+    server.sql("CREATE TABLE metric_values (value float8); INSERT INTO metric_values VALUES (0.5), (2);"
+               "CREATE TABLE allowed_users (revoked_at text); CREATE TABLE ingest_keys (revoked_at text)", "dashboard")
+    dump = server.root / "copy.dump"
+    subprocess.run([str(server.root / "bin/pg_dump"), "-U", "postgres", "-Fc", "-f", str(dump), "dashboard"], check=True)
+    server.sql("CREATE DATABASE dashboard_theirs")
+    before = server.databases()
+    good = server.run("restore_check.sh", str(dump))
+    assert good.returncode == 0 and "restore ok" in good.stdout, good.stderr
+    server.sql("INSERT INTO metric_values VALUES (1)", "dashboard")
+    assert server.run("restore_check.sh", str(dump)).returncode == 1  # different numbers
+    dump.write_bytes(dump.read_bytes()[:-40])
+    broken = server.run("restore_check.sh", str(dump))
+    assert broken.returncode != 0 and "restored:" not in broken.stdout  # stopped at the error, compared nothing
+    server.script(server.root / "bin/createdb", "echo 'already exists' >&2; exit 1")
+    server.script(server.root / "bin/dropdb", 'echo "$@" >>"$SANDBOX/dropped"')
+    assert server.run("restore_check.sh", str(dump)).returncode != 0
+    assert not (server.root / "dropped").exists()  # what this run did not create, it does not drop
+    assert server.databases() == before
+```
+
 ## 10. Деплой: службы и HTTPS
 
-Нужны: сервер на Linux с systemd (Ubuntu или Debian), домен с записью A на адрес сервера, открытые порты 80 и 443. Выполняйте только после «да» владельца.
+Нужны: сервер на Linux с systemd, домен с записью A на адрес сервера, открытые порты 80 и 443. Выполняйте только после «да» владельца.
+
+**Что должно быть на сервере**
+
+```bash
+sudo apt update && sudo apt install -y python3-venv rsync curl
+python3 -c 'import sys; print(sys.version); sys.exit(sys.version_info < (3, 12))' || echo "STOP: Python 3.12+ is needed"
+```
+
+В Ubuntu 24.04 и новее Python подходит. В Ubuntu 22.04 системный Python старше (3.10). Если рядом уже стоит Python 3.12 (`python3.12 --version`, нужен и его пакет `python3.12-venv`), создавайте окружение им: в команде ниже `sudo python3.12 -m venv venv` вместо `sudo python3 -m venv venv`. Больше ничего не меняется: зависимости и службы берут Python из `venv`. Если Python 3.12 нет, остановитесь и решите с владельцем, обновлять ли сервер. Системный Python не подменяйте.
 
 **Пользователь, код, окружение**
 
 ```bash
 sudo useradd --system --home /opt/dashboard --shell /usr/sbin/nologin dashboard
 sudo mkdir -p /opt/dashboard /etc/dashboard
-sudo rsync -a --exclude venv --exclude '*.db' --exclude __pycache__ ./ /opt/dashboard/
-cd /opt/dashboard && sudo python3 -m venv venv && sudo venv/bin/pip install -r requirements.txt
 ```
 
-Код принадлежит root и доступен службе только на чтение. База и копии пишутся в `/var/lib/dashboard`.
-
-**Файлы настроек** (создать пустыми, права `640`, владелец root и группа dashboard; заполнять на сервере, не через чат):
+Команда выкладки (из папки проекта). Она не переносит ничего скрытого (`.env`, `.git`), файлы настроек, ключи, базы и дампы, а всё перенесённое принадлежит root:
 
 ```bash
-for f in backend bot collector; do
+sudo rsync -a --chown=root:root --chmod=D755,F644 --exclude='.*' --exclude='*.env' --exclude='*.key' --exclude='*.pem' \
+  --exclude='*.db*' --exclude='*.sqlite*' --exclude='*.dump*' --exclude=venv --exclude=__pycache__ ./ /opt/dashboard/
+cd /opt/dashboard && sudo python3 -m venv venv && sudo venv/bin/python -m pip install -r requirements.txt
+```
+
+Код принадлежит root и доступен службе только на чтение. Данные лежат в PostgreSQL на этом же сервере, резервные копии – в `/var/lib/dashboard/backup`.
+
+**Файлы настроек** (создать пустыми, заполнять на сервере, не через чат). Команда для **новой** установки: на заполненных файлах её не повторяйте, она их очистит.
+
+```bash
+sudo install -m 600 -o dashboard -g dashboard /dev/null /etc/dashboard/backend.env    # holds the database password
+for f in bot collector; do
   sudo install -m 640 -o root -g dashboard /dev/null /etc/dashboard/$f.env
 done
 ```
 
 | Файл | Что внутри |
 |---|---|
-| `backend.env` | `BOT_TOKEN`, `ALLOWED_TG_IDS`, `SESSION_SECRET`, `DB_PATH=/var/lib/dashboard/dashboard.db`, `BUSINESS_TZ`, `CURRENCY` |
+| `backend.env` | `BOT_TOKEN`, `ALLOWED_TG_IDS`, `SESSION_SECRET`, `BUSINESS_TZ`, `CURRENCY`; строку `DATABASE_URL` допишет `create_db.sh` |
 | `bot.env` | `BOT_TOKEN`, `ALLOWED_TG_IDS`, `PUBLIC_URL=https://<домен>` |
 | `collector.env` | `INGEST_URL=http://127.0.0.1:8000`, `INGEST_KEY`, `BUSINESS_TZ` |
 
 `SESSION_SECRET` создают так: `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`. Не выводите значения на экран и в логи.
+
+**PostgreSQL.** Поставьте PostgreSQL 17 на этот же сервер: команды – в `postgres.md`, раздел 2. Затем создайте роль и базу:
+
+```bash
+sudo bash /opt/dashboard/deploy/create_db.sh
+```
+
+Скрипт работает только с кластером `17/main`. Если в нём уже есть роль или база `dashboard`, он останавливается и ничего не меняет. Пароль базы создаётся на месте, в PostgreSQL уходит только его проверочный код (SCRAM).
+
+`deploy/create_db.sh`:
+
+```bash
+#!/usr/bin/env bash
+# Create the dashboard's own role and database in the PostgreSQL cluster 17/main and write DATABASE_URL into backend.env.
+#   sudo bash deploy/create_db.sh                  first setup; stops when the name «dashboard» is already taken
+#   sudo bash deploy/create_db.sh --new-password   a new password for the role named in backend.env
+# The password is generated here and never printed; PostgreSQL gets only its SCRAM verifier, not the password itself.
+set -euo pipefail
+
+env_file=/etc/dashboard/backend.env
+export PGCLUSTER=17/main  # every PostgreSQL command below talks to this cluster, whatever else runs on the server
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGSERVICE PGPASSWORD PGOPTIONS
+
+stop() { echo "STOP: $1" >&2; exit 1; }
+mode="${1:-create}"
+if [[ "$mode" != create && "$mode" != --new-password ]]; then stop "unknown argument: $mode"; fi
+if [[ "$(id -u)" -ne 0 ]]; then stop "run as root (sudo)"; fi
+if [[ ! -f "$env_file" || -L "$env_file" ]]; then stop "no ordinary file $env_file: create the settings files first"; fi
+if [[ "$mode" == create ]] && grep -q '^DATABASE_URL=.' "$env_file"; then
+  echo "DATABASE_URL is already set in $env_file, nothing changed"
+  exit 0
+fi
+
+cd /  # the system user postgres may have no access to the current folder
+admin() { runuser -u postgres -- psql -X -q -At -v ON_ERROR_STOP=1 "$@"; }
+port="$(admin -c 'SHOW port')" || stop "the PostgreSQL cluster $PGCLUSTER does not answer, look at pg_lsclusters"
+
+if [[ "$mode" == create ]]; then
+  taken="$(admin -c "SELECT 'role' FROM pg_roles WHERE rolname = 'dashboard'
+                     UNION ALL SELECT 'database' FROM pg_database WHERE datname = 'dashboard'" | xargs)"
+  if [[ -n "$taken" ]]; then
+    stop "«dashboard» already exists in cluster $PGCLUSTER ($taken) and was not made by this run. Nothing changed (postgres.md, section 3)"
+  fi
+else
+  if [[ "$(grep -c '^[[:space:]]*DATABASE_URL' "$env_file")" != 1 ]] \
+    || ! grep -Eq "^DATABASE_URL=\"?postgresql://dashboard:[^@]+@127\.0\.0\.1:$port/dashboard\"?\$" "$env_file"; then
+    stop "DATABASE_URL in $env_file is not the role «dashboard» on 127.0.0.1:$port. Nothing changed"
+  fi
+  # t: create_db.sh made this database; f: somebody else did; empty: it does not even belong to the role «dashboard».
+  owned="$(admin -c "SELECT coalesce(shobj_description(d.oid, 'pg_database') LIKE 'dashboard: %', false) FROM pg_database d
+                     JOIN pg_roles r ON r.oid = d.datdba WHERE d.datname = 'dashboard' AND r.rolname = 'dashboard' AND NOT r.rolsuper")"
+fi
+
+made_role="" made_db="" old_verifier="" finished=""
+exec 9<"${env_file%/*}"
+flock -n 9 || stop "another create_db.sh is running"
+work="$(mktemp -d "$env_file.XXXXXX")"  # mode 700, next to the settings file
+cleanup() {
+  trap '' HUP INT TERM  # the way back is not interrupted either
+  rm -rf "$work"
+  if [[ -z "$finished" ]]; then  # undo only what this very run has created or changed
+    if [[ -n "$old_verifier" ]]; then
+      if admin <<<"ALTER ROLE dashboard PASSWORD '$old_verifier'"; then
+        echo "the old password stays in force" >&2
+      else
+        echo "STOP: PostgreSQL does not answer and may have the new password. Start it and repeat --new-password at once" >&2
+      fi
+    fi
+    if [[ -n "$made_db" ]]; then admin -c 'DROP DATABASE dashboard' || true; fi
+    if [[ -n "$made_role" ]]; then admin -c 'DROP ROLE dashboard' || true; fi
+  fi
+}
+trap cleanup EXIT
+
+log_in() {  # with the password $1, the way the dashboard does it
+  echo "127.0.0.1:$port:dashboard:dashboard:$1" >"$work/pgpass"
+  chmod 600 "$work/pgpass"
+  PGPASSFILE="$work/pgpass" psql -X -q -At -w -h 127.0.0.1 -p "$port" -U dashboard -d dashboard -c 'SELECT 1' >/dev/null 2>&1
+}
+socket_login() {  # backups, the digest and /alerts come over the local socket without a password
+  runuser -u dashboard -- psql -X -q -At -w -d dashboard -c 'SELECT 1' >/dev/null \
+    || stop "the local login without a password (peer, see pg_hba.conf) does not work, $env_file is unchanged"
+}
+
+if [[ "$mode" == --new-password ]]; then
+  if [[ "$owned" == f ]] && log_in "$(sed -nE 's|^DATABASE_URL="?postgresql://dashboard:([^@]+)@.*|\1|p' "$env_file")"; then
+    owned=t  # an installation without the mark: the working password in the settings is the proof
+  fi
+  if [[ "$owned" != t ]]; then stop "nothing proves that the role and the database «dashboard» are this dashboard's own. Nothing changed"; fi
+  socket_login
+fi
+
+secret="$(python3 - <<'PY'
+import base64, hashlib, hmac, secrets
+
+password, salt = secrets.token_hex(24), secrets.token_bytes(16)
+salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 4096)
+stored = hashlib.sha256(hmac.digest(salted, b"Client Key", "sha256")).digest()
+server = hmac.digest(salted, b"Server Key", "sha256")
+salt64, stored64, server64 = (base64.b64encode(x).decode() for x in (salt, stored, server))
+print(password, f"SCRAM-SHA-256$4096:{salt64}${stored64}:{server64}")
+PY
+)"
+password="${secret%% *}"
+verifier="${secret#* }"
+
+# The new settings file is ready before anything changes in PostgreSQL: at the end it only takes the place of the old one.
+{
+  awk '!/^DATABASE_URL=/' "$env_file"
+  echo "DATABASE_URL=postgresql://dashboard:$password@127.0.0.1:$port/dashboard"
+} >"$work/env"
+chown dashboard:dashboard "$work/env"
+chmod 600 "$work/env"
+
+if [[ "$mode" == create ]]; then
+  # CREATE fails when the name appeared a moment ago, so another role or database is never changed.
+  admin <<<"CREATE ROLE dashboard LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$verifier'"
+  made_role=yes
+  admin -c "CREATE DATABASE dashboard OWNER dashboard TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"
+  made_db=yes
+  admin -c 'REVOKE ALL ON DATABASE dashboard FROM PUBLIC' \
+        -c "COMMENT ON DATABASE dashboard IS 'dashboard: made by create_db.sh'"  # move_sqlite.sh works only with this mark
+else
+  old_verifier="$(admin -c "SELECT rolpassword FROM pg_authid WHERE rolname = 'dashboard'")"
+  if [[ -z "$old_verifier" ]]; then stop "the role «dashboard» has no password. Nothing changed"; fi
+  admin <<<"ALTER ROLE dashboard PASSWORD '$verifier'"
+fi
+
+log_in "$password" || stop "the login with the new password failed, $env_file is unchanged"
+socket_login
+trap '' HUP INT TERM  # the role and the file change together or not at all
+mv "$work/env" "$env_file"
+finished=yes
+echo "done: database «dashboard», cluster $PGCLUSTER, 127.0.0.1:$port; DATABASE_URL is written to $env_file"
+```
+
+Таблицы создаст само приложение при первом запуске. Что делает каждая настройка и как проверить, что база закрыта снаружи, – в `postgres.md`, разделы 2 и 3.
+
+Проверку резервной копии (когда запускать – в `postgres.md`, раздел 5) делает второй скрипт.
+
+`deploy/restore_check.sh`:
+
+```bash
+#!/usr/bin/env bash
+# Prove that a backup can be restored: load it into a new database with a unique name, compare it with the working one,
+# drop it.     sudo bash /opt/dashboard/deploy/restore_check.sh [copy.dump]
+set -euo pipefail
+
+export PGCLUSTER=17/main  # the dashboard's cluster, whatever else runs on the server
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGSERVICE PGPASSWORD PGOPTIONS
+
+dump="${1:-/var/lib/dashboard/backup/dashboard.dump}"
+if [[ "$(id -u)" -ne 0 ]]; then echo "STOP: run as root (sudo)" >&2; exit 1; fi
+if [[ ! -s "$dump" ]]; then echo "STOP: no copy in $dump" >&2; exit 1; fi
+exec 3<"$dump"
+cd /
+
+as_postgres() { runuser -u postgres -- "$@"; }
+facts() {
+  as_postgres psql -X -At -v ON_ERROR_STOP=1 -d "$1" -c "
+    SELECT 'metric_values', count(*), sum(value::numeric) FROM metric_values
+    UNION ALL SELECT 'allowed_users', count(*), count(revoked_at) FROM allowed_users
+    UNION ALL SELECT 'ingest_keys', count(*), count(revoked_at) FROM ingest_keys"
+}
+
+check="dashboard_check_$(date -u +%Y%m%d%H%M%S)_$$"
+as_postgres createdb --template=template0 --encoding=UTF8 --locale=C "$check"  # an error ends the script here
+trap 'as_postgres dropdb "$check"' EXIT                                        # drops only the database made above
+as_postgres pg_restore --no-owner --no-privileges --single-transaction --dbname="$check" <&3
+
+working="$(facts dashboard)"
+restored="$(facts "$check")"
+printf 'working:\n%s\nrestored:\n%s\n' "$working" "$restored"
+if [[ "$working" != "$restored" ]]; then
+  echo "DIFFERENT: if the dashboard got new data after the copy, make a new copy and repeat" >&2
+  exit 1
+fi
+echo "restore ok"
+```
 
 **Ключ для сборщика** (печатается один раз; сразу записать в `collector.env`):
 
@@ -1580,19 +2153,17 @@ sudo systemctl enable --now dashboard dashboard-bot dashboard-collector.timer da
 ```ini
 [Unit]
 Description=Business dashboard backend
-After=network-online.target
-Wants=network-online.target
+After=network-online.target postgresql@17-main.service
+Wants=network-online.target postgresql@17-main.service
 
 [Service]
 User=dashboard
 Group=dashboard
 WorkingDirectory=/opt/dashboard
 EnvironmentFile=/etc/dashboard/backend.env
-ExecStart=/opt/dashboard/venv/bin/uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-access-log
+ExecStart=/opt/dashboard/venv/bin/python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-access-log
 Restart=always
 RestartSec=3
-# /var/lib/dashboard is created for this user and is the only writable place
-StateDirectory=dashboard
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -1615,7 +2186,7 @@ User=dashboard
 Group=dashboard
 WorkingDirectory=/opt/dashboard
 EnvironmentFile=/etc/dashboard/bot.env
-ExecStart=/opt/dashboard/venv/bin/python bot/bot.py
+ExecStart=/opt/dashboard/venv/bin/python -m bot.bot
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -1661,19 +2232,27 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-`dashboard-backup.service` и `dashboard-backup.timer` (копия базы раз в сутки; увезти её с сервера – решение владельца, например `rsync` или `restic`; нужен пакет `sqlite3`):
+`dashboard-backup.service` и `dashboard-backup.timer` (копия базы программой `pg_dump` раз в сутки; как увезти её с сервера и проверить восстановление – в `postgres.md`, раздел 5):
 
 ```ini
 [Unit]
-Description=Business dashboard database backup (a consistent copy while the app runs)
+Description=Business dashboard database backup (pg_dump, a consistent copy while the app runs)
+After=postgresql@17-main.service
 
 [Service]
 Type=oneshot
 User=dashboard
 Group=dashboard
+# The dashboard's own cluster, even when another PostgreSQL on this server listens on 5432
+Environment=PGCLUSTER=17/main
 # /var/lib/dashboard/backup is created for this user; copy its content off the server with your own tool
 StateDirectory=dashboard dashboard/backup
-ExecStart=/usr/bin/sqlite3 /var/lib/dashboard/dashboard.db ".backup '/var/lib/dashboard/backup/dashboard.db'"
+StateDirectoryMode=0700
+UMask=0077
+# No password here: over the local socket PostgreSQL lets the system user «dashboard» in as the role «dashboard» (peer).
+# Dump to a temporary name and rename only after success, so a failed run never replaces a good copy.
+ExecStart=/usr/bin/pg_dump --format=custom --file=/var/lib/dashboard/backup/dashboard.dump.tmp dashboard
+ExecStartPost=/bin/mv /var/lib/dashboard/backup/dashboard.dump.tmp /var/lib/dashboard/backup/dashboard.dump
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -1718,7 +2297,7 @@ sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 **Кнопка меню бота** (после того, как адрес открывается):
 
 ```bash
-sudo -u dashboard bash -c 'set -a; . /etc/dashboard/bot.env; set +a; cd /opt/dashboard && venv/bin/python bot/bot.py set-menu'
+sudo -u dashboard bash -c 'set -a; . /etc/dashboard/bot.env; set +a; cd /opt/dashboard && venv/bin/python -m bot.bot set-menu'
 ```
 
 **Проверка с другого компьютера:**
@@ -1731,4 +2310,4 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<домен>/api/summary   # mu
 
 Затем владелец открывает бота с телефона, нажимает «Дашборд» и видит экран. Чужой аккаунт должен получить отказ.
 
-**Обновление:** скопировать код (`rsync` как выше), `sudo systemctl restart dashboard dashboard-bot`. Схема базы обновляется сама при старте.
+**Обновление:** скопировать код (`rsync` как выше), `cd /opt/dashboard && sudo venv/bin/python -m pip install -r requirements.txt`, затем `sudo systemctl restart dashboard dashboard-bot`. Если менялись файлы `deploy/*.service`, сначала скопируйте их в `/etc/systemd/system/` и выполните `sudo systemctl daemon-reload`. Схема базы обновляется сама при старте.
