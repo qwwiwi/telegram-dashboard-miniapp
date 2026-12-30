@@ -396,7 +396,7 @@ cd / && sudo -u dashboard sh -c 'umask 077; pg_dump --cluster 17/main -Fc -f "/v
 ```
 
 - **Закрытый доступ остаётся закрытым.** Всех людей и ключи, отозванные в PostgreSQL, скрипт отзывает и в файле SQLite, а сессии браузера закрывает: войти нужно заново.
-- **PostgreSQL не отвечает.** Узнать, кого отозвали, негде, и скрипт остановится. Сначала почините базу. Крайний случай – `back --without-revokes`: сразу после него закройте доступ этим людям руками.
+- **PostgreSQL не отвечает или перенесённых таблиц в нём больше нет.** Узнать, кого отозвали, негде, и скрипт остановится. Сначала почините базу. Крайний случай – `back --without-revokes`: сразу после него закройте доступ этим людям руками.
 
 **Новая попытка.** Исправьте причину в `/opt/dashboard-new`. Запустите `check` (шаг 6). Если прошлый перенос не успел ничего записать, он пройдёт, удалять ничего не нужно. Если он ответил `holds the previous attempt`, после «да» владельца удалите прошлый перенос этой командой и начните с шага 5. Команда удаляет базу, только если на ней стоит пометка, которую оставил `back`:
 
@@ -607,6 +607,12 @@ start_units() {  # one broken unit does not keep the others from starting
   while read -r unit was; do
     if [[ "$was" == active ]] && ! systemctl start "$unit"; then broken="$broken $unit"; fi
   done < <(tac "$state/units")
+  for _ in 1 2 3; do  # systemd reports a start before the program has read its settings: look whether it stays
+    sleep 2
+    while read -r unit was; do
+      if [[ "$was" == active && "$broken " != *" $unit "* ]] && ! systemctl is-active --quiet "$unit"; then broken="$broken $unit"; fi
+    done <"$state/units"
+  done
   if [[ -n "$broken" ]]; then stop "did not start:$broken. Repair (journalctl -u <unit>) and repeat this command"; fi
 }
 
@@ -791,8 +797,10 @@ back() {
     if [[ ! -f "$state/unit-files/$name" ]]; then stop "the saved copy of $name is gone from $state/unit-files. Nothing is stopped"; fi
   done <"$state/units"
   moved="$(ask "SELECT to_regclass('sqlite_import') IS NOT NULL")" || moved=unknown
+  # After a finished «switch» the moved tables must be there. Without them nobody can say what is lost: the same case.
+  if [[ "$moved" == f && "$(stage)" != switching ]]; then moved=unknown; fi
   if [[ "$moved" == unknown && "${1:-}" != --without-revokes ]]; then
-    stop "PostgreSQL does not answer, so nobody knows who was revoked since the move and what new data there is. Repair it.
+    stop "PostgreSQL does not answer or the moved tables are gone, so nobody knows who was revoked since the move and what new data there is. Repair it.
   Last resort: «back --without-revokes». Everything that arrived after «open» is lost, and you must close the access
   of the people revoked since the move by hand at once"
   elif [[ "$moved" != unknown && "${1:-}" == --without-revokes ]]; then
@@ -815,8 +823,10 @@ back() {
     ask "COMMENT ON DATABASE dashboard IS 'dashboard: left by move_sqlite.sh back'" >/dev/null
   fi
   if [[ -d "$old" ]]; then
-    if [[ -e "$new" ]]; then mv "$new" "$new-$(date -u +%Y%m%dT%H%M%SZ)"; fi
-    if [[ -d "$code" ]]; then mv "$code" "$new"; fi
+    if [[ -d "$code" ]]; then  # no such folder: a break between two renames, the new code is in $new already
+      if [[ -e "$new" ]]; then mv "$new" "$new-$(date -u +%Y%m%dT%H%M%SZ)"; fi
+      mv "$code" "$new"
+    fi
     mv "$old" "$code"
   fi
   while read -r name _; do cp -a "$state/unit-files/$name" "$units/"; done <"$state/units"
@@ -997,12 +1007,13 @@ def test_a_failed_move_leaves_everything_to_return(moved: Server) -> None:
     assert active(moved) == ACTIVE and (moved.root / "opt/dashboard/old_code").exists()
 
 
-def test_open_and_back_survive_a_unit_that_does_not_start(moved: Server) -> None:
+@pytest.mark.parametrize("code", [1, 0])  # 0: systemd has started it, but the program died at once
+def test_open_and_back_survive_a_unit_that_does_not_start(moved: Server, code: int) -> None:
     step(moved, "check")
     step(moved, "switch")
     fake = moved.root / "bin/systemctl"
     works = fake.read_text(encoding="utf-8")
-    fake.write_text(works.replace("  start) ", '  start) case "$last" in dashboard-bot*) exit 1 ;; esac; '), encoding="utf-8")
+    fake.write_text(works.replace("  start) ", f'  start) case "$last" in dashboard-bot*) exit {code} ;; esac; '), encoding="utf-8")
     failed = moved.run("move_sqlite.sh", "open")
     assert failed.returncode != 0 and "did not start: dashboard-bot.service" in failed.stderr
     assert active(moved) == ACTIVE - {"dashboard-bot.service"}  # the others work
@@ -1129,6 +1140,23 @@ def test_back_notices_a_change_that_comes_while_it_stops(moved: Server) -> None:
     fake.write_text(works, encoding="utf-8")
     step(moved, "back", "--lose-new-data")
     assert active(moved) == ACTIVE and not list((moved.root / "etc/systemd/system").glob("*.d"))
+
+
+def test_back_after_the_loss_of_the_database_names_the_risk(moved: Server) -> None:
+    for command in ("check", "switch", "open"):
+        step(moved, command)
+    moved.sql("DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION dashboard", "dashboard")
+    lost = moved.run("move_sqlite.sh", "back")  # PostgreSQL answers, but nobody knows any more who was revoked since the move
+    assert lost.returncode != 0 and "who was revoked" in lost.stderr and active(moved) == ACTIVE
+
+
+def test_back_after_a_break_between_the_two_renames(moved: Server) -> None:
+    step(moved, "check")
+    moved.script(moved.root / "bin/mv", 'case "$1" in */opt/dashboard-new) exit 1 ;; esac; exec /bin/mv "$@"')
+    assert moved.run("move_sqlite.sh", "switch").returncode != 0 and not (moved.root / "opt/dashboard").exists()
+    (moved.root / "bin/mv").unlink()
+    step(moved, "back")
+    assert active(moved) == ACTIVE and (moved.root / "opt/dashboard/old_code").exists() and (moved.root / "opt/dashboard-new/app").exists()
 
 
 def test_a_venv_built_for_another_path_is_refused(moved: Server) -> None:

@@ -1732,6 +1732,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FAKES = {
     "id": "echo 0",
     "chown": "exit 0",
+    "flock": "exit 0",
+    "sleep": "exit 0",
     "tac": "exec sed '1!G;h;$!d' \"$@\"",
     "runuser": 'user="$2"; shift 3; PGUSER="$user" exec "$@"',
     "systemctl": """
@@ -2001,12 +2003,19 @@ else
 fi
 
 made_role="" made_db="" old_verifier="" finished=""
+exec 9<"${env_file%/*}"
+flock -n 9 || stop "another create_db.sh is running"
 work="$(mktemp -d "$env_file.XXXXXX")"  # mode 700, next to the settings file
 cleanup() {
+  trap '' HUP INT TERM  # the way back is not interrupted either
   rm -rf "$work"
   if [[ -z "$finished" ]]; then  # undo only what this very run has created or changed
     if [[ -n "$old_verifier" ]]; then
-      admin <<<"ALTER ROLE dashboard PASSWORD '$old_verifier'" && echo "the old password stays in force" >&2
+      if admin <<<"ALTER ROLE dashboard PASSWORD '$old_verifier'"; then
+        echo "the old password stays in force" >&2
+      else
+        echo "STOP: PostgreSQL does not answer and may have the new password. Start it and repeat --new-password at once" >&2
+      fi
     fi
     if [[ -n "$made_db" ]]; then admin -c 'DROP DATABASE dashboard' || true; fi
     if [[ -n "$made_role" ]]; then admin -c 'DROP ROLE dashboard' || true; fi
