@@ -376,6 +376,8 @@ def issue(conn: Conn, tg_id: int, now: float, ttl: int, nonce: str | None, key: 
     token = new_token()
     if nonce is None:
         with conn.transaction():
+            # Two /login at once: the second one waits for this row, so only the last link stays valid.
+            conn.execute("SELECT 1 FROM allowed_users WHERE tg_id=%s FOR UPDATE", (tg_id,))
             conn.execute("UPDATE login_attempts SET consumed_at=%s WHERE binding_hash IS NULL AND issued_tg=%s "
                          "AND consumed_at IS NULL", (now, tg_id))
             conn.execute(
@@ -1118,7 +1120,9 @@ import hashlib
 import hmac
 import logging
 import re
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -1480,6 +1484,23 @@ def test_login_page_is_served(world: World) -> None:
     r = world.browser().get("/login")
     assert r.status_code == 200 and "Перейти в Telegram" in r.text and "/auth/start" in r.text
     assert r.headers["referrer-policy"] == "no-referrer"
+
+
+def test_parallel_login_commands_leave_one_valid_link(world: World) -> None:
+    conns = [world.db() for _ in range(8)]
+    gate = threading.Barrier(len(conns))
+
+    def ask(conn: Conn) -> str:
+        gate.wait()
+        return weblogin.issue(conn, OWNER, T0, 300, None, HMAC_KEY).status
+
+    for _ in range(5):
+        with ThreadPoolExecutor(len(conns)) as pool:
+            assert set(pool.map(ask, conns)) == {"issued"}
+        left = conns[0].execute("SELECT COUNT(*) AS n FROM login_attempts WHERE binding_hash IS NULL AND consumed_at IS NULL")
+        assert left.fetchone() == {"n": 1}
+    for conn in conns:
+        conn.close()
 
 
 def test_disabled_without_settings(pg_url: str) -> None:

@@ -18,30 +18,51 @@
 
 ## 2. Поставить PostgreSQL 17 (Ubuntu, Debian)
 
-Это новая служба на сервере: сначала скажите владельцу, что ставите, и получите «да».
+Это новая служба на сервере: сначала скажите владельцу, что ставите, и получите «да». Сначала посмотрите, что уже стоит:
+
+```bash
+pg_lsclusters 2>/dev/null || echo "no PostgreSQL on this server yet"
+```
+
+PostgreSQL на одном сервере может быть несколько, каждый называется «кластер» и слушает свой порт. Дашборд живёт в кластере `17/main`.
+
+| Что показала команда | Что делать |
+|---|---|
+| ничего нет | ставьте по командам ниже |
+| другая версия, например `16 main 5432` | ставьте по командам ниже: рядом появится `17/main` на следующем порту (обычно 5433). Чужой кластер не трогайте: не меняйте настройки, не перезапускайте. Скажите владельцу, что обновления этой версии после подключения репозитория тоже будут приходить из PGDG |
+| `17 main` уже есть | ставить нечего. Его настройки не меняйте и не перезапускайте: у дашборда будут там свои роль и база |
+
+Команды сверены 30.12.2026 с https://www.postgresql.org/download/linux/ubuntu/ (поддерживаются Ubuntu 26.04, 24.04 и 22.04; для Debian страница `/linux/debian/`, с ней не сверялись):
 
 ```bash
 sudo apt update
 sudo apt install -y postgresql-common ca-certificates
-sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh     # adds the official PostgreSQL repository (PGDG)
+echo | sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh     # adds the official repository (PGDG); it waits for Enter
 sudo apt install -y postgresql-17
 ```
 
-Эти команды записаны по памяти и на сервере **не запускались**. Перед запуском сверьте их с официальной страницей https://www.postgresql.org/download/linux/ubuntu/ (для Debian – `/linux/debian/`).
-
-Пакет сам создаёт сервер базы и запускает его. Оставьте его только на локальном адресе:
+Пакет сам создаёт и запускает кластер `17/main`. Проверка:
 
 ```bash
 cd /
-sudo -u postgres psql -c "ALTER SYSTEM SET listen_addresses = '127.0.0.1'"
-sudo systemctl restart postgresql
-sudo -u postgres psql -Atc "SELECT version()"      # PostgreSQL 17...
-sudo ss -ltnp | grep postgres                      # only 127.0.0.1:5432
+sudo -u postgres psql --cluster 17/main -Atc "SELECT version()"          # PostgreSQL 17...
+sudo -u postgres psql --cluster 17/main -Atc "SHOW port"                 # 5432, or 5433 when another PostgreSQL was here first
+sudo -u postgres psql --cluster 17/main -Atc "SHOW listen_addresses"     # localhost
+sudo ss -ltnp | grep postgres                                            # only 127.0.0.1 and [::1]
 ```
 
-Если PostgreSQL на сервере уже стоит для другого проекта, `listen_addresses` не трогайте, пока не узнаете, кто им пользуется. Второй сервер базы пакет ставит на следующий свободный порт (обычно 5433), первый он не меняет.
+`localhost` стоит в пакете сразу, менять ничего не нужно. Если там другое значение, а кластер `17/main` только что поставили вы, верните его и перезапустите **только этот** кластер:
+
+```bash
+sudo -u postgres psql --cluster 17/main -c "ALTER SYSTEM SET listen_addresses = 'localhost'"
+sudo systemctl restart postgresql@17-main
+```
+
+Если кластер стоял до вас, остановитесь и спросите владельца.
 
 Правила:
+- в каждой команде `psql`, `createdb`, `dropdb`, `pg_dump`, `pg_restore` пишите `--cluster 17/main` первым параметром (в скриптах и службах это делает переменная `PGCLUSTER=17/main`). Без него команда может попасть в чужой кластер;
+- `systemctl restart postgresql` перезапускает **все** кластеры. Нужный называется `postgresql@17-main`;
 - порт базы не открывают в firewall, не пробрасывают наружу и не вносят в DNS;
 - если база на другой машине, нужен закрытый канал (VPN или SSH-туннель), а не открытый порт.
 
@@ -55,28 +76,42 @@ sudo bash /opt/dashboard/deploy/create_db.sh
 
 Что он делает:
 
-1. Создаёт роль `dashboard`: может входить, но не суперпользователь, не создаёт базы и роли.
-2. Создаёт отдельную базу `dashboard`, владелец – эта роль. Чужие роли к ней не подключаются. Кодировка задана явно (UTF-8), чтобы русские буквы работали и на сервере без настроенного языка.
-3. Генерирует пароль, проверяет вход с ним и записывает строку `DATABASE_URL` в `/etc/dashboard/backend.env` (права 600, владелец `dashboard`). На экран, в командную строку и в журнал PostgreSQL пароль не попадает.
-4. Если `DATABASE_URL` уже есть в файле, ничего не меняет. Повторный запуск безопасен.
+1. Смотрит, нет ли в кластере `17/main` роли или базы `dashboard`. Если есть, печатает `STOP` и ничего не меняет.
+2. Создаёт роль `dashboard`: может входить, но не суперпользователь, не создаёт базы и роли.
+3. Создаёт отдельную базу `dashboard`, владелец – эта роль. Чужие роли к ней не подключаются. Кодировка задана явно (UTF-8), чтобы русские буквы работали и на сервере без настроенного языка.
+4. Пароль создаёт сам. В PostgreSQL уходит не пароль, а его проверочный код (SCRAM), поэтому пароля нет ни в журнале PostgreSQL, ни в командной строке, ни на экране. Проверяет вход и записывает строку `DATABASE_URL` в `/etc/dashboard/backend.env` (права 600, владелец `dashboard`).
+5. При ошибке удаляет только то, что успел создать в этом же запуске. Если `DATABASE_URL` уже есть в файле, ничего не меняет.
 
 Проверка:
 
 ```bash
-sudo -u postgres psql -Atc "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = 'dashboard'"   # f|f|f
-sudo stat -c '%a %U' /etc/dashboard/backend.env                                                                      # 600 dashboard
+cd /
+sudo -u postgres psql --cluster 17/main -Atc "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = 'dashboard'"   # f|f|f
+sudo stat -c '%a %U' /etc/dashboard/backend.env                                                                                      # 600 dashboard
 ```
 
-Пароль лежит в одном месте. Резервная копия, сводка и ручные запросы ходят через локальный сокет: PostgreSQL видит, что команду запустил системный пользователь `dashboard`, и пускает его в роль `dashboard` без пароля (правило `peer`, в пакетах Ubuntu и Debian оно включено сразу). Поэтому под пользователем `dashboard` не запускайте ничего постороннего: ему доступны все данные дашборда.
+**Скрипт остановился: имя занято.** Узнайте, чьё оно: `sudo -u postgres psql --cluster 17/main -c '\l+ dashboard' -c '\du+ dashboard'` и `sudo -u postgres psql --cluster 17/main -d dashboard -c '\dt'`. Чужую базу не трогайте, решение за владельцем. Если это ваша пустая база от прерванного запуска (таблиц нет, `DATABASE_URL` в `backend.env` нет), после «да» владельца удалите её и роль и запустите скрипт снова:
 
-Сменить пароль: удалите строку `DATABASE_URL` из `backend.env`, запустите `create_db.sh` ещё раз (роль и данные останутся, пароль станет новым) и перезапустите `dashboard`.
+```bash
+cd / && sudo -u postgres dropdb --cluster 17/main dashboard; sudo -u postgres dropuser --cluster 17/main dashboard
+```
+
+**Сменить пароль** (отдельное действие, данные не меняются):
+
+```bash
+sudo bash /opt/dashboard/deploy/create_db.sh --new-password && sudo systemctl restart dashboard
+```
+
+Если эта команда прервалась ошибкой, повторите её: до успешного конца в файле стоит старый пароль.
+
+Пароль лежит в одном месте. Резервная копия, сводка и ручные запросы ходят через локальный сокет: PostgreSQL видит, что команду запустил системный пользователь `dashboard`, и пускает его в роль `dashboard` без пароля (правило `peer`, в пакетах Ubuntu и Debian оно включено сразу). Поэтому под пользователем `dashboard` не запускайте ничего постороннего: ему доступны все данные дашборда.
 
 ## 4. Посмотреть таблицы
 
 **Командой** (агенту этого хватает):
 
 ```bash
-cd / && sudo -u dashboard psql dashboard -c "SELECT key, day, value, source FROM metric_values WHERE dim = '' ORDER BY day DESC LIMIT 20"
+cd / && sudo -u dashboard psql --cluster 17/main dashboard -c "SELECT key, day, value, source FROM metric_values WHERE dim = '' ORDER BY day DESC LIMIT 20"
 ```
 
 **В окне браузера** (по желанию владельца) – Adminer, один PHP-файл. Он слушает только `127.0.0.1`, открывается через SSH-туннель и работает, пока открыт терминал. Отдельная роль видит таблицы, но ничего не может изменить.
@@ -84,13 +119,13 @@ cd / && sudo -u dashboard psql dashboard -c "SELECT key, day, value, source FROM
 ```bash
 sudo apt install -y php-cli php-pgsql
 sudo mkdir -p /opt/adminer      # put the file from https://www.adminer.org/ here under the name index.php
-cd / && sudo -u postgres psql -d dashboard <<'SQL'
+cd / && sudo -u postgres psql --cluster 17/main -v ON_ERROR_STOP=1 --single-transaction -d dashboard <<'SQL'
 CREATE ROLE dashboard_view LOGIN;
 GRANT CONNECT ON DATABASE dashboard TO dashboard_view;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO dashboard_view;
 ALTER DEFAULT PRIVILEGES FOR ROLE dashboard IN SCHEMA public GRANT SELECT ON TABLES TO dashboard_view;
 SQL
-sudo -u postgres psql -c '\password dashboard_view'      # asks for a password, does not show it
+sudo -u postgres psql --cluster 17/main -c '\password dashboard_view'      # asks for a password, does not show it
 ```
 
 На своём компьютере:
@@ -99,7 +134,7 @@ sudo -u postgres psql -c '\password dashboard_view'      # asks for a password, 
 ssh -t -L 8081:127.0.0.1:8081 <сервер> "sudo -u nobody php -S 127.0.0.1:8081 -t /opt/adminer"
 ```
 
-Откройте `http://127.0.0.1:8081`: система PostgreSQL, сервер `127.0.0.1`, пользователь `dashboard_view`, база `dashboard`. `Ctrl+C` в терминале всё закрывает. В Caddy Adminer не добавляйте: это вход к данным мимо проверки Telegram-id.
+Откройте `http://127.0.0.1:8081`: система PostgreSQL, сервер `127.0.0.1:<порт>` (порт – из раздела 2), пользователь `dashboard_view`, база `dashboard`. `Ctrl+C` в терминале всё закрывает. В Caddy Adminer не добавляйте: это вход к данным мимо проверки Telegram-id.
 
 ## 5. Резервные копии
 
@@ -109,35 +144,56 @@ ssh -t -L 8081:127.0.0.1:8081 <сервер> "sudo -u nobody php -S 127.0.0.1:80
 sudo systemctl start dashboard-backup && sudo ls -l /var/lib/dashboard/backup/
 ```
 
-**Увезти с сервера.** Копия рядом с базой не спасает от поломки сервера. На другой машине, раз в сутки (хранит семь последних, по дням недели):
+**Увезти с сервера.** Копия рядом с базой не спасает от поломки сервера. В ней цифры бизнеса и Telegram-id, поэтому папка закрыта от других пользователей. Скрипт для другой машины, раз в сутки (хранит семь последних, по дням недели):
 
 ```bash
-f="dashboard-$(date +%u).dump"
-ssh <сервер> 'sudo cat /var/lib/dashboard/backup/dashboard.dump' > "$f.tmp" && test -s "$f.tmp" && mv "$f.tmp" "$f"
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077                                   # new files are readable by this user only
+dir="$HOME/dashboard-copies"
+mkdir -p "$dir" && chmod 700 "$dir"
+f="$dir/dashboard-$(date +%u).dump"
+ssh <сервер> 'sudo cat /var/lib/dashboard/backup/dashboard.dump' >"$f.tmp"
+test -s "$f.tmp"
+mv "$f.tmp" "$f"
 ```
 
-Куда увозить, решает владелец. В копии лежат цифры бизнеса и Telegram-id: храните её как закрытый документ.
+**Что ещё нужно, чтобы пережить потерю сервера.** В дампе есть цифры, люди и настройки сводки, но от ключей сборщиков там только хеши, а токена бота и паролей нет совсем. Кроме дампа храните:
 
-**Проверить восстановление.** Копия, которую ни разу не восстанавливали, – не копия. Восстановите её в пустую базу, сравните и удалите проверочную базу:
+| Что | Где лежит | Если копии нет |
+|---|---|---|
+| код проекта | git | собирать заново |
+| файлы настроек: токен бота, ключи, доступы сборщиков к источникам | `/etc/dashboard/` | новые значения для всего (ниже) |
+| службы и адрес сайта | `/etc/systemd/system/dashboard*`, свои службы с другими именами, `/etc/caddy/Caddyfile` | взять из `deploy/` проекта |
+
+Файлы настроек – секреты. Копируйте их после каждого изменения, в ту же закрытую папку или туда, где владелец хранит пароли, и никогда – в git и чат (скрипт с теми же `set` и `umask`, что выше):
 
 ```bash
-cd /
-sudo -u postgres createdb --template=template0 --encoding=UTF8 --locale=C restore_check
-sudo cat /var/lib/dashboard/backup/dashboard.dump \
-  | sudo -u postgres pg_restore --no-owner --no-privileges --exit-on-error --dbname=restore_check
-for db in dashboard restore_check; do
-  sudo -u postgres psql -d "$db" -Atc "SELECT count(*), sum(value::numeric) FROM metric_values"
-done
-sudo -u postgres dropdb restore_check
+ssh <сервер> 'sudo sh -c "cd / && tar -cz etc/dashboard etc/caddy/Caddyfile etc/systemd/system/dashboard*"' >"$HOME/dashboard-copies/settings.tar.gz"
 ```
 
-Две строки должны совпасть. Если между копией и проверкой сработал сборщик, снимите копию заново и повторите.
-
-**Восстановить по-настоящему** (новый сервер): поставьте PostgreSQL (раздел 2), создайте файлы настроек и базу (раздел 3) и, **до первого запуска дашборда**, выполните:
+**Проверить восстановление.** Копия, которую ни разу не восстанавливали, – не копия:
 
 ```bash
-cd / && sudo cat <файл копии> | sudo -u dashboard pg_restore --no-owner --no-privileges --exit-on-error --dbname=dashboard
+sudo bash /opt/dashboard/deploy/restore_check.sh
 ```
+
+Скрипт создаёт проверочную базу с новым именем, загружает в неё копию, сравнивает число строк и суммы с рабочей базой, удаляет только эту проверочную базу и печатает `restore ok`. Если между копией и проверкой сработал сборщик, числа разойдутся: снимите копию заново и повторите. Файл с другой машины проверяется так же: путь – первым параметром.
+
+**Восстановить по-настоящему** (новый сервер):
+
+1. Выполните `starter.md`, раздел 10, до «Файлы настроек» включительно, и раздел 2 этого файла. Настройки возьмите из копии; из `backend.env` удалите строку `DATABASE_URL` (пароль старого сервера).
+2. Создайте базу: раздел 3. Сборщики и дашборд пока не запускайте.
+3. Загрузите копию. Всё идёт одной транзакцией: при ошибке база остаётся пустой, исправьте причину и повторите.
+
+```bash
+cd / && sudo cat <файл копии> | sudo -u dashboard pg_restore --cluster 17/main --no-owner --no-privileges --single-transaction --dbname=dashboard
+```
+
+4. Проверьте порт в `DATABASE_URL` файлов `alerts.env` и `bot.env` (если они есть): он мог измениться.
+5. Если копии настроек нет, выпустите новые значения. Токен бота – в BotFather, `SESSION_SECRET` и ключи входа из браузера – новые случайные. Ключ сборщика восстановить нельзя, а его имя в базе занято: `... -m app.keys revoke collector`, затем `... -m app.keys create collector-2`, новый ключ – в `collector.env`.
+6. Запустите службы, затем проверьте, что сборщика пускают: `sudo systemctl start dashboard-collector`, и в `ingest_log` появилась свежая строка.
+7. Если была роль `dashboard_view`, выполните SQL из раздела 4 ещё раз: права в копию не входят.
 
 ## 6. Маленький сервер и обслуживание
 
@@ -147,21 +203,19 @@ cd / && sudo cat <файл копии> | sudo -u dashboard pg_restore --no-owner
 
 ## 7. У вас уже стоит дашборд на SQLite
 
-Для тех, кто собрал дашборд по прошлой версии этого скилла: база – файл `dashboard.db`, в `backend.env` стоит `DB_PATH`. Проверить: `sudo grep '^DB_PATH=' /etc/dashboard/backend.env`. Ниже – переезд с возможностью вернуться назад. Файл SQLite при этом не меняется и не удаляется.
+Для тех, кто собрал дашборд по прошлой версии этого скилла: база – один файл, в `backend.env` стоит `DB_PATH`. Проверить: `sudo grep '^DB_PATH=' /etc/dashboard/backend.env`.
 
-Порядок важен: сначала всё готовим при работающем дашборде (шаги 1–4), потом короткая остановка (шаги 5–9). Пути ниже – из `starter.md`; если у вас другие, подставьте свои. Команды установки, остановки и запуска служб – только после «да» владельца.
+Как это устроено. Новый код кладём рядом со старым, в `/opt/dashboard-new`, и готовим всё при работающем дашборде (шаги 1–6). Потом короткая остановка: скрипт `deploy/move_sqlite.sh` переносит данные и включает только экран (шаг 7). Вы сравниваете цифры, и лишь после этого включаются сборщики и бот (шаги 8–9). **До шага 9 возврат ничего не стоит**: новых данных ещё нет.
+
+Правила:
+- выполняйте шаги по порядку и не заменяйте команды скрипта своими. Напечатано `STOP` – остановитесь, прочитайте причину, данные при этом целы;
+- установка, создание базы, шаги 7 и 9 – только после «да» владельца;
+- пути рассчитаны на `starter.md`: код в `/opt/dashboard`, настройки в `/etc/dashboard`, backend на `127.0.0.1:8000`. Если у вас другие, исправьте строки в начале `move_sqlite.sh` и `create_db.sh` до запуска;
+- файл SQLite не удаляется. Пишет в него только возврат: отмечает тех, кому закрыли доступ.
 
 ### Шаг 1. Запомнить, как было
 
 Откройте дашборд и снимите экраны «Сводка» и всех отделов за 7, 30 и 90 дней: с ними сравните результат. Переезд закончите в тот же день: периоды считаются до вчерашнего дня, завтра цифры сдвинутся сами.
-
-Сохраните код, настройки и службы:
-
-```bash
-sudo cp -a /opt/dashboard /opt/dashboard-sqlite
-sudo cp -a /etc/dashboard /etc/dashboard-sqlite
-sudo mkdir -p /root/dashboard-units-sqlite && sudo cp -a /etc/systemd/system/dashboard* /root/dashboard-units-sqlite/
-```
 
 ### Шаг 2. Перевести код (на рабочей копии, не на сервере)
 
@@ -171,15 +225,17 @@ sudo mkdir -p /root/dashboard-units-sqlite && sudo cp -a /etc/systemd/system/das
 |---|---|
 | `app/db.py`, `app/auth.py`, `app/keys.py`, `tools/dev_server.py`, `tests/test_dashboard.py` | заменить целиком на новые из `starter.md` |
 | `app/settings.py`, `app/main.py` | заменить целиком; свои правки перенести поверх (см. ниже) |
-| `tools/with_pg.sh`, `tests/conftest.py`, `deploy/create_db.sh` | добавить, это новые файлы из `starter.md` |
+| `tools/with_pg.sh`, `tests/conftest.py`, `tests/test_deploy.py`, `deploy/create_db.sh`, `deploy/restore_check.sh` | добавить, это новые файлы из `starter.md` |
 | `requirements.txt` | добавить строку `psycopg[binary]` |
 | `.env.example` | `DB_PATH` заменить на `DATABASE_URL`, как в `starter.md`, раздел 3 |
 | `.gitignore` | добавить `*.dump`; строки `*.db*` оставить |
-| `deploy/dashboard.service`, `deploy/dashboard-backup.service` | заменить на новые из `starter.md`, раздел 10 |
-| `tools/sqlite_to_postgres.py`, `tests/test_sqlite_to_postgres.py` | добавить, код в конце этого раздела |
-| `app/metrics.py`, `static/`, `bot/`, `collectors/`, таймеры, Caddyfile | **не трогать**: там ваши метрики, экраны и источники, от базы они не зависят |
-| Если подключён вход из браузера: `app/weblogin.py`, `tests/test_web_login.py` | заменить на новые из `web-login.md`; правки `settings.py` и `main.py` из того же файла применить заново; `static/` и `bot/` не трогать |
-| Если подключены алерты: `alerts/store.py`, `alerts/morning.py`, `dashboard-alerts.service` | заменить на новые из `alerts.md`; добавить `tests/test_alerts.py` |
+| `deploy/dashboard.service`, `deploy/dashboard-bot.service`, `deploy/dashboard-backup.service` | заменить на новые из `starter.md`, раздел 10; свои правки служб перенести поверх |
+| `deploy/move_sqlite.sh`, `tools/sqlite_to_postgres.py` и их тесты | добавить, код в конце этого раздела |
+| `app/metrics.py`, `static/`, `collectors/`, таймеры, Caddyfile | **не трогать**: там ваши метрики, экраны и источники, от базы они не зависят |
+| `bot/bot.py` | не трогать, если бот не отвечает на `/alerts` |
+| Если бот отвечает на `/alerts` | старый ответ читает файл SQLite: замените его двумя правками из `alerts.md`, раздел 12 |
+| Если подключён вход из браузера: `app/weblogin.py`, `tests/test_web_login.py` | заменить на новые из `web-login.md`; правки `settings.py` и `main.py` из того же файла применить заново; `static/` и правки `bot/bot.py` не трогать |
+| Если подключены алерты: `alerts/store.py`, `alerts/morning.py`, `deploy/dashboard-alerts.service` | заменить на новые из `alerts.md`; файл службы положить в `deploy/`; добавить `tests/test_alerts.py` |
 
 Что именно меняли вы сами, покажет сравнение со старым каркасом. Он остался в истории скилла: `git show 1315401:references/starter.md` в папке скилла.
 
@@ -201,7 +257,7 @@ sudo mkdir -p /root/dashboard-units-sqlite && sudo cp -a /etc/systemd/system/das
 | `INTEGER PRIMARY KEY` | `BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY` |
 | Telegram-id `INTEGER`, дробные `REAL` | `BIGINT`, `DOUBLE PRECISION`: в PostgreSQL `INTEGER` и `REAL` занимают 4 байта, большие id не поместятся, дробные потеряют точность |
 
-Если у вас есть **свои таблицы** (или `events` из `database.md`), их создание в PostgreSQL добавьте в `SCHEMA` в `app/db.py`, с типами из этой таблицы. Скрипт переноса скопирует и их. Таблицу с данными, которой нет в PostgreSQL, он не пропустит молча: откажется и назовёт её.
+Если у вас есть **свои таблицы** (или `events` из `database.md`), их создание в PostgreSQL добавьте в `SCHEMA` в `app/db.py`, с типами из этой таблицы. Скрипт переноса скопирует и их, порядок таблиц и связи между ними он учитывает сам. Таблицу с данными, которой нет в PostgreSQL, он не пропустит молча: откажется и назовёт её.
 
 Готово, когда тесты зелёные, без «skipped» (PostgreSQL 17 нужен и здесь, см. `starter.md`, раздел 2):
 
@@ -212,89 +268,535 @@ bash tools/with_pg.sh venv/bin/python -m pytest
 
 ### Шаг 3. Поставить PostgreSQL на сервер
 
-Раздел 2 этого файла. Старый дашборд продолжает работать.
+Раздел 2 этого файла, вместе с проверкой, какие кластеры уже стоят. Ещё нужны пакеты из `starter.md`, раздел 10, «Что должно быть на сервере». Старый дашборд продолжает работать.
 
-### Шаг 4. Создать роль и базу
+### Шаг 4. Положить новый код рядом со старым
 
-Скопируйте на сервер один файл `deploy/create_db.sh` (в `/root/`) и запустите `sudo bash /root/create_db.sh`. Он допишет `DATABASE_URL` в `/etc/dashboard/backend.env`. Старая версия эту строку не читает. Команду создания пустых файлов настроек из `starter.md` **не запускайте**: она очистит ваши.
-
-### Шаг 5. Остановить сборщики и службы
+Из папки проекта. Скрытые файлы, настройки, базы и дампы команда не переносит:
 
 ```bash
-systemctl list-timers --all | grep dashboard      # every timer of yours must be in the next command
-sudo systemctl stop dashboard-collector.timer dashboard-collector.service dashboard-backup.timer dashboard-bot dashboard
-sudo systemctl stop dashboard-alerts.timer dashboard-alerts.service      # only if the digest is installed
+sudo mkdir -p /opt/dashboard-new
+sudo rsync -a --chown=root:root --chmod=D755,F644 --exclude='.*' --exclude='*.env' --exclude='*.key' --exclude='*.pem' \
+  --exclude='*.db*' --exclude='*.sqlite*' --exclude='*.dump*' --exclude=venv --exclude=__pycache__ ./ /opt/dashboard-new/
+cd /opt/dashboard-new && sudo python3 -m venv venv && sudo venv/bin/python -m pip install -r requirements.txt
 ```
 
-С этого момента дашборд не открывается. Пропуск сборщика не страшен: он каждый раз присылает последние дни заново.
+Если системный `python3` старше 3.12, а старый дашборд работает на своём, возьмите тот же: `sudo "$(readlink -f /opt/dashboard/venv/bin/python)" -m venv venv`.
 
-### Шаг 6. Копия файла SQLite
+### Шаг 5. Создать роль и базу
 
 ```bash
-sudo -u dashboard sqlite3 /var/lib/dashboard/dashboard.db ".backup '/var/lib/dashboard/before-postgres.db'"
-sudo -u dashboard sqlite3 /var/lib/dashboard/before-postgres.db "PRAGMA integrity_check"      # ok
+sudo bash /opt/dashboard-new/deploy/create_db.sh
 ```
 
-### Шаг 7. Выложить новый код
+Скрипт допишет `DATABASE_URL` в `/etc/dashboard/backend.env`. Старая версия эту строку не читает. Команду создания пустых файлов настроек из `starter.md` **не запускайте**: она очистит ваши.
 
-Из папки проекта, как при обычном обновлении:
+### Шаг 6. Проверка и репетиция
 
 ```bash
-sudo rsync -a --exclude venv --exclude '*.db' --exclude '*.dump' --exclude __pycache__ ./ /opt/dashboard/
-cd /opt/dashboard && sudo venv/bin/pip install -r requirements.txt
-sudo cp deploy/dashboard.service deploy/dashboard-backup.service /etc/systemd/system/
-sudo systemctl daemon-reload
+sudo bash /opt/dashboard-new/deploy/move_sqlite.sh check
 ```
 
-Если подключена сводка: в `/etc/dashboard/alerts.env` замените строку `DB_PATH=...` на `DATABASE_URL=...` из `alerts.md`, раздел 4, и скопируйте новый `dashboard-alerts.service`. То же в `bot.env`, если бот отвечает на `/alerts`.
+Дашборд работает, ничего не меняется. Скрипт:
+- берёт путь к базе у **работающей** службы, а не из инструкции;
+- находит все службы и таймеры дашборда и запоминает, какие включены. Если вашего сборщика в списке нет, остановитесь: он не остановится при переезде;
+- показывает файлы, которые есть только в старой папке (`LOOK`). Нужные положите в `/opt/dashboard-new`;
+- переносит копию данных во временную базу и сверяет её. Здесь всплывают все отказы переноса, пока ничего не остановлено: повреждённый файл, лишняя таблица, текст, который PostgreSQL не принимает.
 
-### Шаг 8. Перенести данные и сверить
+Нужны `ok` в каждой строке, `all tables match` и `ready` в конце. Покажите вывод владельцу и получите «да» на остановку.
+
+### Шаг 7. Переключить
 
 ```bash
-sudo -u dashboard bash -c 'set -a; . /etc/dashboard/backend.env; set +a; cd /opt/dashboard && venv/bin/python tools/sqlite_to_postgres.py /var/lib/dashboard/dashboard.db'
+sudo bash /root/dashboard-move/move_sqlite.sh switch
 ```
 
-Скрипт печатает по строке на таблицу: сколько строк в SQLite и в PostgreSQL и суммы чисел с обеих сторон. Он сравнивает не только количество, но и сами строки. Нужны `ok` в каждой строке, `all tables match` в конце и код выхода 0. Запустите его второй раз: вывод должен быть тем же.
+Скрипт останавливает все найденные службы и таймеры, снимает копию файла SQLite рядом с ним (`before-postgres-<время>.db`), проверяет её на повреждения и переносит **именно её**. Старый код остаётся в `/opt/dashboard-sqlite`. Перенос идёт одной транзакцией, затем второй запуск только сверяет: `all tables match` печатается дважды. В `alerts.env` и `bot.env` дописывается адрес базы. В конце включается один backend.
 
-Если что-то не сошлось, скрипт не записывает **ничего** и говорит, в какой таблице дело. Дашборд в это время ещё стоит, старые данные целы: исправьте причину и повторите или вернитесь назад (ниже).
+Если что-то не сошлось, в PostgreSQL не записано ничего, а скрипт печатает команду возврата.
 
-### Шаг 9. Включить и проверить на экране
+### Шаг 8. Сравнить экраны
+
+Откройте дашборд кнопкой меню бота (сам бот пока молчит) и сравните с экранами из шага 1: «Сводка» и отделы, 7, 30 и 90 дней. Цифры те же. Сборщики стоят, пропуск не страшен: они каждый раз присылают последние дни заново.
+
+Что-то не так – возвращайтесь (ниже), это бесплатно. Всё верно – получите «да» владельца на шаг 9.
+
+### Шаг 9. Впустить новые данные
 
 ```bash
-sudo systemctl start dashboard dashboard-bot
-curl -s http://127.0.0.1:8000/healthz      # {"ok":true}
+sudo bash /root/dashboard-move/move_sqlite.sh open
 ```
 
-1. Откройте дашборд с телефона и сравните с экранами из шага 1: «Сводка» и отделы, 7, 30 и 90 дней. Цифры те же.
-2. Запустите сборщик руками: `sudo systemctl start dashboard-collector`, затем `cd / && sudo -u dashboard psql dashboard -c "SELECT * FROM ingest_log ORDER BY id DESC LIMIT 3"`. Прежний ключ сборщика работает, менять его не нужно.
-3. Включите таймеры: `sudo systemctl start dashboard-collector.timer dashboard-backup.timer` (и `dashboard-alerts.timer`, если сводка подключена).
-4. Снимите первую копию и проверьте восстановление: раздел 5.
+Включается всё, что работало до переезда. С этого момента новые данные есть только в PostgreSQL. Проверьте:
+
+1. Сборщик: `sudo systemctl start dashboard-collector`, затем `cd / && sudo -u dashboard psql --cluster 17/main dashboard -c "SELECT * FROM ingest_log ORDER BY id DESC LIMIT 3"`. Прежний ключ работает, менять его не нужно.
+2. Если бот отвечает на `/alerts`: владелец отправляет `/alerts` и видит свои настройки. Без Telegram – команда в конце раздела 12 `alerts.md`.
+3. Если подключена сводка: `--dry-run` из `alerts.md`, раздел 11.
+4. Первая копия: `sudo systemctl start dashboard-backup && sudo bash /opt/dashboard/deploy/restore_check.sh`, ответ `restore ok`.
+5. Таймеры: `systemctl list-timers --all | grep dashboard`.
 
 Отозванные люди остаются отозванными, вход из браузера и настройки сводки переезжают вместе с базой.
 
 ### Вернуться на SQLite
 
 ```bash
-sudo systemctl stop dashboard-collector.timer dashboard-backup.timer dashboard-bot dashboard      # and dashboard-alerts.timer
-sudo mv /opt/dashboard /opt/dashboard-postgres && sudo cp -a /opt/dashboard-sqlite /opt/dashboard
-sudo mv /etc/dashboard /etc/dashboard-postgres && sudo cp -a /etc/dashboard-sqlite /etc/dashboard
-sudo cp -a /root/dashboard-units-sqlite/. /etc/systemd/system/ && sudo systemctl daemon-reload
-sudo systemctl start dashboard dashboard-bot dashboard-collector.timer dashboard-backup.timer
+sudo bash /root/dashboard-move/move_sqlite.sh back
 ```
 
-Файл `dashboard.db` остался таким, каким был при остановке. То, что пришло уже в PostgreSQL, в нём не появится: последние дни сборщик пришлёт сам, более ранние запросите у источника. Если после переезда вы кому-то закрыли доступ, закройте его ещё раз.
+Команда работает с любого места после начала шага 7, в том числе если он оборвался. Она останавливает всё, возвращает старый код и файлы служб и включает те службы и таймеры, которые работали до переезда. Новый код возвращается в `/opt/dashboard-new`.
 
-Перед новой попыткой переезда удалите базу `dashboard` в PostgreSQL (`cd / && sudo -u postgres dropdb dashboard`, после «да» владельца) и начните с шага 4.
+- **До шага 9** ничего не теряется.
+- **После шага 9** (или если новые данные всё же пришли) скрипт остановится и перечислит, чего в файле SQLite нет: цифры, присланные после переезда (последние дни сборщики пришлют сами, более ранние правки пропадут), новые люди и ключи, настройки `/alerts`, журнал сводки (сегодняшняя может прийти второй раз). Если владелец согласен, повторите с `--lose-new-data`. До этого снимите копию: `sudo systemctl start dashboard-backup`.
+- **Закрытый доступ остаётся закрытым.** Всех людей и ключи, отозванные в PostgreSQL, скрипт отзывает и в файле SQLite, а сессии браузера закрывает: войти нужно заново.
+- **PostgreSQL не отвечает.** Узнать, кого отозвали, негде, и скрипт остановится. Сначала почините базу. Крайний случай – `back --without-revokes`: сразу после него закройте доступ этим людям руками.
+
+**Новая попытка.** Исправьте причину в `/opt/dashboard-new`. База `dashboard` хранит прошлый перенос, и второй раз в неё писать нельзя. После «да» владельца удалите её (создали её вы на шаге 5) и начните с шага 5:
+
+```bash
+cd /
+sudo -u postgres dropdb --cluster 17/main dashboard
+sudo -u postgres dropuser --cluster 17/main dashboard
+sudo sed -i '/^DATABASE_URL=/d' /etc/dashboard/backend.env
+```
 
 ### Когда всё хорошо
 
-Через неделю без замечаний, после «да» владельца: уберите `DB_PATH` из `backend.env`, удалите `/opt/dashboard-sqlite`, `/etc/dashboard-sqlite` (там секреты) и `/root/dashboard-units-sqlite`. Копию `before-postgres.db` увезите с сервера и храните вместе с остальными.
+Через неделю без замечаний, после «да» владельца: удалите строку `DB_PATH` из `backend.env`, `alerts.env` и `bot.env`, папки `/opt/dashboard-sqlite` (старая команда выкладки могла занести туда `.env` и `.git`) и `/root/dashboard-move`. Копию `before-postgres-<время>.db` увезите с сервера и храните вместе с остальными, затем удалите её и старый файл базы.
 
 ### Если вы уже переходили на Postgres по старой версии этого файла
 
-Данные переносить не нужно: таблицы те же. Выполните шаги 1, 2, 5, 7 и 9; `DATABASE_URL` остаётся прежним. Если база живёт в Supabase, прочитайте ещё раздел 8.
+Данные переносить не нужно: таблицы те же, `move_sqlite.sh` не нужен. Снимите копию базы, выполните шаг 2, выложите код и файлы служб как обычное обновление (`starter.md`, конец раздела 10), `DATABASE_URL` остаётся прежним. Если база живёт в Supabase, прочитайте ещё раздел 8.
 
-### Скрипт переноса и его тест
+### Скрипты переезда и их тесты
+
+`deploy/move_sqlite.sh`:
+
+```bash
+#!/usr/bin/env bash
+# Move a running dashboard from SQLite to PostgreSQL on the server, step by step (references/postgres.md, section 7).
+#   sudo bash /opt/dashboard-new/deploy/move_sqlite.sh check
+#       find the real database and services, rehearse the move on a throwaway PostgreSQL. Stops and changes nothing.
+#   sudo bash /root/dashboard-move/move_sqlite.sh switch
+#       stop everything, take a checked snapshot, change the code, move the data, start the backend ONLY.
+#   sudo bash /root/dashboard-move/move_sqlite.sh open
+#       start the rest (bot, collectors, timers): from here new data exists only in PostgreSQL.
+#   sudo bash /root/dashboard-move/move_sqlite.sh back
+#       return to SQLite. Free before «open»; after it the script says what is lost and asks for --lose-new-data.
+# The SQLite file is never deleted. Only «back» writes to it: people revoked in the meantime stay revoked.
+set -euo pipefail
+
+state=/root/dashboard-move      # what was found and saved, for the next commands
+code=/opt/dashboard             # the running code
+new=/opt/dashboard-new          # the prepared new code with its own venv
+old=/opt/dashboard-sqlite       # the old code during and after the move
+conf=/etc/dashboard
+units=/etc/systemd/system
+backend=http://127.0.0.1:8000
+export PGCLUSTER=17/main LC_ALL=C.UTF-8
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGSERVICE PGPASSWORD PGOPTIONS
+
+stop() { echo "STOP: $1" >&2; exit 1; }
+say() { echo "== $1"; }
+stage() { cat "$state/stage" 2>/dev/null || echo none; }
+as_dashboard() { runuser -u dashboard -- "$@"; }
+ask() { as_dashboard psql -X -At -v ON_ERROR_STOP=1 -d dashboard -c "$1"; }
+
+# A consistent copy of the SQLite file $1 into the new file $2, checked for damage.
+snapshot() {
+  as_dashboard python3 - "$1" "$2" <<'PY'
+import os
+import sqlite3
+import sys
+from pathlib import Path
+
+os.umask(0o077)
+source = sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True)
+target = sqlite3.connect(sys.argv[2])
+source.backup(target)
+source.close()
+target.execute("PRAGMA journal_mode=DELETE")
+answer = target.execute("PRAGMA integrity_check").fetchall()
+target.close()
+if answer != [("ok",)]:
+    sys.exit("STOP: integrity_check: the SQLite file is damaged, do not move it")
+PY
+}
+
+# Run the copy script of the project folder $1 on the snapshot $2. The address comes from the environment, not argv.
+import_into() {
+  (cd "$1" && as_dashboard venv/bin/python tools/sqlite_to_postgres.py "$2")
+}
+
+stop_units() {
+  local unit
+  while read -r unit _; do systemctl stop "$unit"; done <"$state/units"
+  while read -r unit _; do
+    if systemctl is-active --quiet "$unit"; then stop "$unit does not stop"; fi
+  done <"$state/units"
+}
+
+start_units() {
+  local unit was
+  while read -r unit was; do
+    if [[ "$was" == active ]]; then systemctl start "$unit"; fi
+  done < <(tac "$state/units")
+}
+
+check() {
+  local pid db unit name found work extra
+  if [[ "$(stage)" != none && "$(stage)" != checked ]]; then stop "the move has already begun (stage: $(stage))"; fi
+  if [[ ! -x "$new/venv/bin/python" ]]; then stop "no prepared code in $new"; fi
+  if [[ -e "$old" ]]; then stop "$old already exists: look what it is and move it away first"; fi
+  if ! grep -q '^DATABASE_URL=.' "$conf/backend.env"; then stop "no DATABASE_URL in $conf/backend.env: run create_db.sh first"; fi
+  systemctl is-active --quiet dashboard || stop "the old dashboard must be running: the path of its database is taken from it"
+
+  pid="$(systemctl show -p MainPID --value dashboard)"
+  db="$(tr '\0' '\n' <"/proc/$pid/environ" | sed -n 's/^DB_PATH=//p')"
+  if [[ -z "$db" ]]; then stop "the running service has no DB_PATH: this is not the SQLite version"; fi
+  if [[ "$db" != /* ]]; then db="$(readlink "/proc/$pid/cwd")/$db"; fi
+  if [[ ! -f "$db" ]]; then stop "the running service points to $db, but there is no such file"; fi
+
+  install -d -m 700 "$state"
+  # Every unit of the dashboard: by name, or because it uses its folders. Timers first: that is the order of stopping.
+  found="$( { cd "$units"; ls -d dashboard*.service dashboard*.timer; grep -lsE '/(opt|etc)/dashboard(/|"|$)' ./*.service; } \
+    2>/dev/null | sed 's|^\./||' | sort -u)" || true
+  while read -r unit; do
+    name="${unit%.service}.timer"
+    if [[ "$unit" == *.service && -f "$units/$name" ]]; then echo "$name"; fi
+    echo "$unit"
+  done <<<"$found" | sort -u | sort -t. -k2,2r -s | while read -r unit; do
+    echo "$unit $(systemctl is-active "$unit" || true)"
+  done >"$state/units.new"
+  mv "$state/units.new" "$state/units"
+  for name in dashboard dashboard-bot dashboard-backup dashboard-alerts; do
+    if [[ -f "$units/$name.service" && ! -f "$new/deploy/$name.service" ]]; then
+      stop "$name.service is installed on the server, but there is no new version in $new/deploy"
+    fi
+  done
+  echo "$db" >"$state/db_path"
+  say "database of the running service: $db"
+  say "these units will be stopped and later started as they are now:"
+  cat "$state/units"
+  if extra="$(grep -rls "$code" /etc/cron* /var/spool/cron 2>/dev/null)"; then
+    say "LOOK: cron also uses $code, switch these jobs off yourself for the time of the move:"
+    echo "$extra"
+  fi
+  extra="$(diff -rq --exclude=venv --exclude=__pycache__ --exclude=tests "$code" "$new" | grep "^Only in $code[/:]")" || true
+  if [[ -n "$extra" ]]; then
+    say "LOOK: these files exist only in the old folder. If the dashboard or a collector needs one, put it into $new:"
+    echo "$extra"
+  fi
+
+  say "rehearsal on a throwaway PostgreSQL, the dashboard keeps working"
+  work="$(as_dashboard mktemp -d /var/tmp/dashmove.XXXXXX)"
+  # shellcheck disable=SC2064  # the path is fixed now on purpose
+  trap "rm -rf '$work'" EXIT
+  snapshot "$db" "$work/snapshot.db"
+  # shellcheck disable=SC2016  # expanded by the inner shell
+  (cd "$new" && TMPDIR="$work" as_dashboard bash tools/with_pg.sh bash -c \
+    'DATABASE_URL="$TEST_DATABASE_URL" exec venv/bin/python tools/sqlite_to_postgres.py "$1"' _ "$work/snapshot.db")
+  if ! [[ "$0" -ef "$state/move_sqlite.sh" ]]; then install -m 700 "$0" "$state/move_sqlite.sh"; fi
+  echo checked >"$state/stage"
+  say "ready. Next, after the owner's «yes»: sudo bash $state/move_sqlite.sh switch"
+}
+
+switch() {
+  local db copy busy name port url
+  if [[ "$(stage)" != checked ]]; then stop "run «check» first (stage: $(stage))"; fi
+  db="$(cat "$state/db_path")"
+  trap 'echo "STOP: the move is not finished, the SQLite file is untouched. Return: sudo bash $state/move_sqlite.sh back" >&2' EXIT
+  echo switching >"$state/stage"
+  say "stopping"
+  stop_units
+  busy="$(find /proc/[0-9]*/fd -lname "$db*" 2>/dev/null | head -n 1)" || true
+  if [[ -n "$busy" ]]; then stop "another process still has $db open: $busy"; fi
+
+  copy="$(dirname "$db")/before-postgres-$(date -u +%Y%m%dT%H%M%SZ).db"
+  snapshot "$db" "$copy"
+  echo "$copy" >"$state/snapshot"
+  say "checked snapshot: $copy"
+
+  mkdir -p "$state/unit-files"
+  while read -r name _; do cp -a "$units/$name" "$state/unit-files/"; done <"$state/units"
+  mv "$code" "$old"
+  mv "$new" "$code"
+  for name in dashboard dashboard-bot dashboard-backup dashboard-alerts; do
+    if [[ -f "$units/$name.service" ]]; then install -m 644 "$code/deploy/$name.service" "$units/$name.service"; fi
+  done
+  systemctl daemon-reload
+
+  # The digest and a bot that answers /alerts read the database too: over the local socket, without a password.
+  port="$(ask 'SHOW port')"
+  for name in alerts bot; do
+    if grep -qs '^DB_PATH=' "$conf/$name.env" && ! grep -q '^DATABASE_URL=' "$conf/$name.env"; then
+      printf '\nDATABASE_URL="postgresql:///dashboard?host=/var/run/postgresql&port=%s"\n' "$port" >>"$conf/$name.env"
+      say "DATABASE_URL added to $conf/$name.env"
+    fi
+  done
+
+  url="$(sed -n 's/^DATABASE_URL=//p' "$conf/backend.env")"
+  url="${url//\"/}"
+  say "moving the data"
+  DATABASE_URL="$url" import_into "$code" "$copy"
+  say "second run: only compares"
+  DATABASE_URL="$url" import_into "$code" "$copy"
+  ask 'SELECT count(*) FROM ingest_log' >"$state/ingest_rows"
+
+  systemctl start dashboard
+  python3 - "$backend/healthz" <<'PY'
+import sys
+import time
+import urllib.request
+
+for _ in range(30):
+    try:
+        with urllib.request.urlopen(sys.argv[1], timeout=2) as answer:
+            sys.exit(0 if answer.status == 200 else 1)
+    except OSError:
+        time.sleep(1)
+sys.exit("the backend does not answer, look at: journalctl -u dashboard -n 50")
+PY
+  echo switched >"$state/stage"
+  trap - EXIT
+  say "the backend works on PostgreSQL; collectors, bot and timers still stand. Compare the screens now."
+  say "everything is right: sudo bash $state/move_sqlite.sh open      something is wrong: ... back"
+}
+
+open_all() {
+  if [[ "$(stage)" != switched ]]; then stop "run «switch» first (stage: $(stage))"; fi
+  echo opened >"$state/stage"
+  start_units
+  say "started as before the move:"
+  systemctl list-timers --all 'dashboard*' --no-pager
+}
+
+# People and keys revoked in PostgreSQL become revoked in the SQLite file too, web sessions are closed.
+carry_revokes() {
+  local revoked
+  revoked="$(ask "SELECT json_build_object(
+    'people', (SELECT coalesce(json_agg(json_build_array(tg_id, revoked_at)), '[]') FROM allowed_users WHERE revoked_at IS NOT NULL),
+    'keys', (SELECT coalesce(json_agg(json_build_array(revoked_at, key_hash)), '[]') FROM ingest_keys WHERE revoked_at IS NOT NULL))")"
+  # shellcheck disable=SC2016  # Python, not shell
+  as_dashboard python3 -c '
+import json
+import sqlite3
+import sys
+
+revoked = json.load(sys.stdin)
+db = sqlite3.connect(sys.argv[1])
+with db:
+    db.executemany("INSERT INTO allowed_users(tg_id, revoked_at) VALUES (?, ?) ON CONFLICT(tg_id) DO UPDATE SET "
+                   "revoked_at = COALESCE(allowed_users.revoked_at, excluded.revoked_at)", revoked["people"])
+    db.executemany("UPDATE ingest_keys SET revoked_at = ? WHERE key_hash = ? AND revoked_at IS NULL", revoked["keys"])
+    for table in ("login_attempts", "web_sessions"):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)).fetchone():
+            db.execute(f"DELETE FROM {table}")
+db.close()
+' "$1" <<<"$revoked"
+}
+
+back() {
+  local db moved name
+  case "$(stage)" in none | checked) stop "nothing to return from (stage: $(stage))" ;; esac
+  db="$(cat "$state/db_path")"
+  if [[ "${1:-}" != --without-revokes ]]; then
+    moved="$(ask "SELECT to_regclass('sqlite_import') IS NOT NULL")" \
+      || stop "PostgreSQL does not answer, so nobody knows who was revoked since the move. Repair it, or run
+  «back --without-revokes» and close the access of those people by hand at once"
+  else
+    moved=f
+  fi
+  if [[ "$moved" == t && "${1:-}" != --lose-new-data ]] \
+    && [[ "$(stage)" == opened || "$(ask 'SELECT count(*) FROM ingest_log')" != "$(cat "$state/ingest_rows" 2>/dev/null)" ]]; then
+    stop "new data has already arrived in PostgreSQL. The SQLite file does not have it: numbers sent since the move
+  (collectors send the last days again, older corrections are lost), people added, new collector keys, settings of
+  /alerts, the log of the digest (today's digest may come twice). Revoked people and keys stay revoked.
+  Everybody has to log in to the browser version again. If the owner agrees: sudo bash $0 back --lose-new-data"
+  fi
+  say "stopping"
+  stop_units
+  if [[ "$moved" == t ]]; then
+    carry_revokes "$db"
+    say "revoked people and keys are revoked in the SQLite file too"
+  fi
+  if [[ -d "$old" ]]; then
+    if [[ -e "$new" ]]; then mv "$new" "$new-$(date -u +%Y%m%dT%H%M%SZ)"; fi
+    if [[ -d "$code" ]]; then mv "$code" "$new"; fi
+    mv "$old" "$code"
+  fi
+  if [[ -d "$state/unit-files" ]]; then cp -a "$state/unit-files/." "$units/"; fi
+  systemctl daemon-reload
+  start_units
+  mv "$state" "$state-$(date -u +%Y%m%dT%H%M%SZ)"
+  say "the dashboard works on SQLite again: $db. The new code waits in $new"
+}
+
+if [[ "$(id -u)" -ne 0 ]]; then stop "run as root (sudo)"; fi
+case "${1:-}" in
+  check) check ;;
+  switch) switch ;;
+  open) open_all ;;
+  back) back "${2:-}" ;;
+  *) stop "usage: move_sqlite.sh check | switch | open | back" ;;
+esac
+```
+
+`tests/test_move_sqlite.py`:
+
+```python
+"""deploy/move_sqlite.sh from the first check to the way back, in the sandbox of tests/test_deploy.py."""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import threading
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import pytest
+
+from tests.test_deploy import ROOT, Server, server  # noqa: F401 - the fixture
+from tests.test_sqlite_to_postgres import OLD_SCHEMA
+
+ACTIVE = {"dashboard.service", "dashboard-bot.service", "dashboard-collector.timer", "ads.timer"}
+
+
+class Health(BaseHTTPRequestHandler):
+    """Plays the backend that systemd would have started."""
+
+    def do_GET(self) -> None:  # noqa: N802
+        self.send_response(200)
+        self.end_headers()
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+def old_database(path: Path, value: float) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.executescript(OLD_SCHEMA + f"""
+        INSERT INTO allowed_users(tg_id) VALUES (1), (2);
+        INSERT INTO metric_defs VALUES ('sales.revenue', 'sales', 'Выручка', 'money', 'sum');
+        INSERT INTO metric_values(key, day, value, source) VALUES ('sales.revenue', '2026-03-01', {value}, 'crm');
+        INSERT INTO ingest_keys(name, key_hash) VALUES ('collector', 'h1');
+        INSERT INTO ingest_log(key_name, source, rows) VALUES ('collector', 'crm', 1);
+        CREATE TABLE web_sessions (tg_id INTEGER)""")
+    db.close()
+
+
+@pytest.fixture()
+def moved(server: Server, monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:  # noqa: F811
+    """A server with the old version: DB_PATH points to an unusual place, a stale file lies in the usual one."""
+    root = server.root
+    old_database(root / "var/lib/dashboard/dashboard.db", 1.0)
+    old_database(root / "var/lib/dashboard/real/live.db", 777.5)
+    units = root / "etc/systemd/system"
+    units.mkdir(parents=True)
+    for name in ("dashboard.service", "dashboard-bot.service", "dashboard-collector.service", "dashboard-collector.timer", "ads.timer"):
+        (units / name).write_text("old unit\n", encoding="utf-8")
+    (units / "ads.service").write_text(f"ExecStart={root}/opt/dashboard/venv/bin/python ads.py\n", encoding="utf-8")
+    (units / "other.service").write_text("ExecStart=/opt/other\n", encoding="utf-8")
+    for name in ACTIVE | {"other.service"}:
+        (root / "active" / name).touch()
+    process = root / "proc/77"
+    process.mkdir(parents=True)
+    (process / "environ").write_text(f"BOT_TOKEN=1:x\0DB_PATH={root}/var/lib/dashboard/real/live.db\0", encoding="utf-8")
+    (root / "opt/dashboard").mkdir()
+    (root / "opt/dashboard/old_code").touch()
+    new = root / "opt/dashboard-new"
+    new.mkdir()
+    for name in ("app", "alerts", "tools", "deploy"):
+        if (ROOT / name).exists():
+            (new / name).symlink_to(ROOT / name)
+    (new / "venv/bin").mkdir(parents=True)
+    server.script(new / "venv/bin/python", f'exec "{sys.executable}" "$@"')
+    (root / "etc/dashboard/backend.env").write_text("BOT_TOKEN=1:x\n", encoding="utf-8")
+    (root / "etc/dashboard/bot.env").write_text("DB_PATH=/x", encoding="utf-8")
+    assert server.run("create_db.sh").returncode == 0
+    url = f"postgresql:///dashboard?host={server.address['host']}&user=dashboard"  # the throwaway server has no network port
+    (root / "etc/dashboard/backend.env").write_text(f"BOT_TOKEN=1:x\nDATABASE_URL={url}\n", encoding="utf-8")
+    health = HTTPServer(("127.0.0.1", 0), Health)
+    threading.Thread(target=health.serve_forever, daemon=True).start()
+    read = Path.read_text
+    monkeypatch.setattr(Path, "read_text", lambda self, *a, **k: read(self, *a, **k).replace(
+        "http://127.0.0.1:8000", f"http://127.0.0.1:{health.server_port}"))
+    yield server
+    health.shutdown()
+    health.server_close()
+
+
+def active(server: Server) -> set[str]:  # noqa: F811
+    return {p.name for p in (server.root / "active").iterdir()} - {"other.service"}
+
+
+def step(server: Server, *args: str) -> str:  # noqa: F811
+    done = server.run("move_sqlite.sh", *args)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return done.stdout
+
+
+def test_the_real_database_moves_and_the_way_back_is_free(moved: Server) -> None:
+    root = moved.root
+    said = step(moved, "check")
+    assert "old_code" in said and "dashboard-new: app" not in said  # a file the new code does not have
+    assert "real/live.db" in said and "sqlite=777.5 postgres=777.5" in said  # not the stale file in the usual place
+    assert active(moved) == ACTIVE and moved.sql("SELECT to_regclass('metric_values')", "dashboard") == [(None,)]  # untouched
+    live = (root / "var/lib/dashboard/real/live.db").read_bytes()
+    said = step(moved, "switch")
+    assert said.count("all tables match") == 2 and active(moved) == {"dashboard.service"}  # only the backend works
+    assert moved.sql("SELECT value FROM metric_values", "dashboard") == [(777.5,)]
+    assert "port=" in (root / "etc/dashboard/bot.env").read_text(encoding="utf-8")
+    assert (root / "etc/systemd/system/dashboard.service").read_text(encoding="utf-8") != "old unit\n"
+    assert (root / "var/lib/dashboard/real/live.db").read_bytes() == live
+    moved.sql("UPDATE allowed_users SET revoked_at='2026-03-05 00:00:00' WHERE tg_id=2;"
+              "INSERT INTO allowed_users(tg_id, revoked_at) VALUES (3, '2026-03-05 00:00:00')", "dashboard")
+    db = sqlite3.connect(root / "var/lib/dashboard/real/live.db")
+    db.executescript("INSERT INTO web_sessions VALUES (1)")
+    db.close()
+    step(moved, "back")  # nothing new has arrived: no questions
+    assert active(moved) == ACTIVE and (root / "opt/dashboard/old_code").exists() and (root / "opt/dashboard-new/app").exists()
+    assert (root / "etc/systemd/system/dashboard.service").read_text(encoding="utf-8") == "old unit\n"
+    db = sqlite3.connect(root / "var/lib/dashboard/real/live.db")
+    assert db.execute("SELECT tg_id FROM allowed_users WHERE revoked_at IS NULL").fetchall() == [(1,)]  # stay revoked
+    assert db.execute("SELECT count(*) FROM web_sessions").fetchone() == (0,)
+    db.close()
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_the_way_back_after_new_data_needs_a_decision(moved: Server, opened: bool) -> None:
+    for command in ("check", "switch", *(["open"] if opened else [])):
+        step(moved, command)
+    if opened:
+        assert active(moved) == ACTIVE  # everything that worked before works again, nothing else
+    else:  # a collector got through before «open», e.g. after a reboot
+        moved.sql("INSERT INTO ingest_log(key_name, source, rows) VALUES ('collector', 'crm', 1)", "dashboard")
+    refused = moved.run("move_sqlite.sh", "back")
+    assert refused.returncode != 0 and "does not have it" in refused.stderr
+    assert (moved.root / "opt/dashboard-sqlite").exists() and "dashboard.service" in active(moved)  # nothing stopped
+    step(moved, "back", "--lose-new-data")
+    assert active(moved) == ACTIVE
+
+
+def test_a_failed_move_leaves_everything_to_return(moved: Server) -> None:
+    step(moved, "check")
+    db = sqlite3.connect(moved.root / "var/lib/dashboard/real/live.db")
+    db.executescript("CREATE TABLE mine (x INTEGER); INSERT INTO mine VALUES (1)")  # appeared after the rehearsal
+    db.close()
+    failed = moved.run("move_sqlite.sh", "switch")
+    assert failed.returncode != 0 and "mine: 1 rows" in failed.stderr and "back" in failed.stderr and active(moved) == set()
+    step(moved, "back")
+    assert active(moved) == ACTIVE and (moved.root / "opt/dashboard/old_code").exists()
+
+
+def test_check_needs_the_running_old_version(moved: Server) -> None:
+    (moved.root / "proc/77/environ").write_text("DATABASE_URL=x\0", encoding="utf-8")
+    assert "no DB_PATH" in moved.run("move_sqlite.sh", "check").stderr
+    (moved.root / "active/dashboard.service").unlink()
+    assert "must be running" in moved.run("move_sqlite.sh", "check").stderr
+```
 
 `tools/sqlite_to_postgres.py`:
 
@@ -302,15 +804,17 @@ sudo systemctl start dashboard dashboard-bot dashboard-collector.timer dashboard
 """Copy the database of an old dashboard (one SQLite file) into PostgreSQL, then compare both sides.
 
 Run from the project folder with the target address in the environment:
-    DATABASE_URL=postgresql://... python tools/sqlite_to_postgres.py /var/lib/dashboard/dashboard.db
-The SQLite file is opened read-only and is never changed. Stop the dashboard and the collectors first.
+    DATABASE_URL=postgresql://... python tools/sqlite_to_postgres.py <snapshot.db>
+Give it a finished snapshot, not the working file: deploy/move_sqlite.sh makes one. The file is opened read-only.
 Everything happens in one transaction: either every table matches and the copy is kept, or nothing is written.
-A repeated run finds the same rows and changes nothing. If PostgreSQL already holds other numbers (the new dashboard has
-been working), the script refuses. Exit code: 0 = every table matches, 1 = nothing was written, 2 = wrong arguments.
+The first successful run leaves a mark in the table sqlite_import. A repeated run sees the mark, writes nothing and only
+compares. Rows that did not come from this file are never touched: the script refuses.
+Exit code: 0 = every table matches, 1 = refused, nothing was written, 2 = wrong arguments.
 """
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os
@@ -318,6 +822,7 @@ import sqlite3
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -327,30 +832,30 @@ from psycopg.rows import tuple_row
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.db import Conn, connect, migrate  # noqa: E402
+from app.db import UTC_NOW, Conn, connect, migrate  # noqa: E402
 
 logger = logging.getLogger("sqlite_to_postgres")
 
-# Parents first: metric_values refers to metric_defs, alert_recipients to allowed_users. Unlisted tables go last.
-ORDER = ["metric_defs", "allowed_users", "metric_values", "ingest_keys", "ingest_log", "events", "alert_settings",
-         "alert_recipients", "alert_log", "alert_spend", "login_attempts", "web_sessions"]
 SUMS = {"metric_values": "value", "ingest_log": "rows", "events": "amount", "alert_spend": "cost_usd"}
 # PostgreSQL may know more here (new metrics in the code, people from ALLOWED_TG_IDS): extra rows are fine.
-MAY_HAVE_MORE = {"metric_defs", "allowed_users"}
-KEEP = sql.SQL("ON CONFLICT DO NOTHING")
-# A revoke made on either side wins: this script never gives access back.
-MERGE_USERS = sql.SQL(
-    "ON CONFLICT(tg_id) DO UPDATE SET added_at = LEAST(allowed_users.added_at, excluded.added_at), "
-    "name = CASE WHEN allowed_users.name = '' THEN excluded.name ELSE allowed_users.name END, "
-    "revoked_at = COALESCE(allowed_users.revoked_at, excluded.revoked_at)")
+MERGE = {
+    "metric_defs": sql.SQL("ON CONFLICT DO NOTHING"),
+    # A revoke made on either side wins: this script never gives access back.
+    "allowed_users": sql.SQL(
+        "ON CONFLICT(tg_id) DO UPDATE SET added_at = LEAST(allowed_users.added_at, excluded.added_at), "
+        "name = CASE WHEN allowed_users.name = '' THEN excluded.name ELSE allowed_users.name END, "
+        "revoked_at = COALESCE(allowed_users.revoked_at, excluded.revoked_at)"),
+}
+BAD_TEXT = object()  # stands for a text value that PostgreSQL cannot store: a NUL character or broken UTF-8
 
 
 @dataclass
 class Source:
-    """One SQLite table, read into memory."""
+    """One SQLite table, read into memory. ``last_id`` is its AUTOINCREMENT counter (0 without one)."""
 
     columns: list[str]
     rows: list[tuple[Any, ...]]
+    last_id: int = 0
 
 
 @dataclass
@@ -362,28 +867,66 @@ class Report:
 
 
 class CopyRefused(RuntimeError):
-    """The two sides do not match; the transaction is rolled back."""
+    """The copy cannot be kept; the transaction is rolled back. ``args[0]`` is the report."""
+
+
+def refuse(problem: str) -> CopyRefused:
+    """A refusal with a single reason."""
+    return CopyRefused(Report(problems=[problem]))
+
+
+def to_text(raw: bytes) -> object:
+    """Text of the SQLite file, or BAD_TEXT."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return BAD_TEXT
+    return BAD_TEXT if "\x00" in text else text
 
 
 def read_sqlite(path: Path) -> dict[str, Source]:
-    """All tables of the SQLite file, as one consistent snapshot, through a read-only connection."""
+    """All tables of the SQLite file, through a read-only connection.
+
+    Raises:
+        CopyRefused: the file is damaged or holds text that PostgreSQL cannot store.
+    """
     src = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    src.text_factory = to_text
     try:
         src.execute("BEGIN")
-        names = [r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite~_%' ESCAPE '~'")]
-        names.sort(key=lambda n: (ORDER.index(n) if n in ORDER else len(ORDER), n))
+        if src.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise refuse("the SQLite file is damaged (PRAGMA integrity_check)")
+        names = sorted(r[0] for r in src.execute("SELECT name FROM sqlite_master WHERE type = 'table'"))
+        counters = dict(src.execute("SELECT name, seq FROM sqlite_sequence")) if "sqlite_sequence" in names else {}
         out: dict[str, Source] = {}
-        for name in names:
+        report = Report()
+        for name in (n for n in names if not n.startswith("sqlite_")):
             quoted = '"' + name.replace('"', '""') + '"'
             columns = [r[1] for r in src.execute(f"PRAGMA table_info({quoted})")]
-            out[name] = Source(columns, src.execute(f"SELECT * FROM {quoted}").fetchall())
+            out[name] = Source(columns, src.execute(f"SELECT * FROM {quoted}").fetchall(), counters.get(name) or 0)
+            for i, column in enumerate(columns):
+                if bad := sum(r[i] is BAD_TEXT for r in out[name].rows):
+                    report.problems.append(f"{name}.{column}: {bad} values with a NUL character or broken UTF-8, PostgreSQL "
+                                           "cannot store them. Clean them in the old dashboard first")
+        if report.problems:
+            raise CopyRefused(report)
         return out
     finally:
         src.close()
 
 
+def fingerprint(source: dict[str, Source]) -> str:
+    """One hash of everything that was read: tells a repeated run from a move of another file."""
+    digest = hashlib.sha256()
+    for name, src in source.items():
+        digest.update(repr((name, src.columns, src.last_id)).encode())
+        for row in sorted(map(repr, src.rows)):
+            digest.update(row.encode())
+    return digest.hexdigest()
+
+
 def create_tables(conn: Conn) -> None:
-    """Tables of the skeleton and of the installed extensions, made by the project's own code."""
+    """Tables of the skeleton and of the installed extensions, made by the project's own code, and the mark."""
     migrate(conn, [])
     try:
         from alerts.store import ensure_tables
@@ -397,6 +940,69 @@ def create_tables(conn: Conn) -> None:
         pass
     else:
         web_login_tables(conn)
+    conn.execute(f"CREATE TABLE sqlite_import (fingerprint TEXT NOT NULL, at TEXT NOT NULL DEFAULT ({UTC_NOW}))")
+
+
+def target_columns(conn: Conn, table: str) -> set[str]:
+    """Column names of a PostgreSQL table, empty when there is no such table."""
+    return {r["column_name"] for r in conn.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = %s", (table,))}
+
+
+def check_target(conn: Conn, source: dict[str, Source], report: Report) -> None:
+    """Every table and column must exist in PostgreSQL, and the tables must still be empty."""
+    for table, src in source.items():
+        target = target_columns(conn, table)
+        if not target:
+            if src.rows:
+                report.problems.append(f"{table}: {len(src.rows)} rows, but no such table in PostgreSQL. Create it there first")
+        elif missing := [c for c in src.columns if c not in target]:
+            report.problems.append(f"{table}: PostgreSQL has no column {', '.join(missing)}. Add it there first")
+        elif table not in MERGE and conn.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(sql.Identifier(table))).fetchone():
+            report.problems.append(f"{table}: PostgreSQL already holds rows that did not come from this file")
+
+
+def insert_all(conn: Conn, source: dict[str, Source]) -> None:
+    """Insert every table. Foreign keys are checked once, after the last table: the order of the tables does not matter."""
+    keys = conn.execute(
+        "SELECT conrelid::regclass::text AS tbl, conname, condeferrable, condeferred FROM pg_constraint "
+        "WHERE contype = 'f' AND connamespace = current_schema()::regnamespace").fetchall()
+    alter = sql.SQL("ALTER TABLE {} ALTER CONSTRAINT {} {}")
+    for k in keys:
+        conn.execute(alter.format(sql.SQL(k["tbl"]), sql.Identifier(k["conname"]), sql.SQL("DEFERRABLE INITIALLY DEFERRED")))
+    for table, src in source.items():
+        if not src.rows:
+            continue
+        query = sql.SQL("INSERT INTO {} ({}) VALUES ({}) {}").format(
+            sql.Identifier(table), sql.SQL(", ").join(map(sql.Identifier, src.columns)),
+            sql.SQL(", ").join([sql.Placeholder()] * len(src.columns)), MERGE.get(table, sql.SQL("")))
+        try:
+            with conn.cursor() as cur:
+                cur.executemany(query, src.rows)
+        except psycopg.Error as exc:
+            raise refuse(f"{table}: PostgreSQL did not accept the rows ({describe(exc)})") from None
+    conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+    for k in keys:  # as they were
+        mode = "NOT DEFERRABLE" if not k["condeferrable"] else f"DEFERRABLE INITIALLY {'DEFERRED' if k['condeferred'] else 'IMMEDIATE'}"
+        conn.execute(alter.format(sql.SQL(k["tbl"]), sql.Identifier(k["conname"]), sql.SQL(mode)))
+
+
+def move_id_counters(conn: Conn, source: dict[str, Source]) -> None:
+    """The next generated id must be above every id ever used on either side. A counter never goes back; ALTER SEQUENCE,
+    unlike setval(), is undone together with the transaction."""
+    for table, src in source.items():
+        for r in conn.execute(
+                "SELECT column_name, pg_get_serial_sequence(quote_ident(table_name), column_name) AS seq "
+                "FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = %s "
+                "AND (is_identity = 'YES' OR column_default LIKE 'nextval(%%')", (table,)).fetchall():
+            if r["seq"] is None:
+                continue
+            seq = sql.SQL(r["seq"])
+            now = conn.execute(sql.SQL("SELECT last_value + is_called::int AS next FROM {}").format(seq)).fetchone()["next"]
+            top = conn.execute(sql.SQL("SELECT COALESCE(MAX({}), 0) AS top FROM {}").format(
+                sql.Identifier(r["column_name"]), sql.Identifier(table))).fetchone()["top"]
+            if (following := max(top, src.last_id) + 1) > now:
+                conn.execute(sql.SQL("ALTER SEQUENCE {} RESTART WITH {}").format(seq, sql.Literal(following)))
 
 
 def total(table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> float | None:
@@ -407,27 +1013,16 @@ def total(table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> float 
     return math.fsum(r[i] for r in rows if r[i] is not None)
 
 
-def copy_table(conn: Conn, table: str, src: Source, report: Report) -> None:
-    """Copy one table and compare it with the source."""
-    target = {r["column_name"] for r in conn.execute(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = %s", (table,))}
-    if not target:
-        if src.rows:
-            report.problems.append(f"{table}: {len(src.rows)} rows, but no such table in PostgreSQL. Create it there first")
-        else:
-            report.lines.append(f"{table:17} empty, no such table in PostgreSQL, skipped")
-        return
-    missing = [c for c in src.columns if c not in target]
-    if missing:
-        report.problems.append(f"{table}: PostgreSQL has no column {', '.join(missing)}. Add it there first")
+def compare(conn: Conn, table: str, src: Source, report: Report) -> None:
+    """Compare the rows themselves, not only their number."""
+    if not target_columns(conn, table):
+        report.lines.append(f"{table:17} empty, no such table in PostgreSQL, skipped")
         return
     names = sql.SQL(", ").join(map(sql.Identifier, src.columns))
     with conn.cursor(row_factory=tuple_row) as cur:
-        cur.executemany(sql.SQL("INSERT INTO {} ({}) VALUES ({}) {}").format(
-            sql.Identifier(table), names, sql.SQL(", ").join([sql.Placeholder()] * len(src.columns)),
-            MERGE_USERS if table == "allowed_users" else KEEP), src.rows)
-        copied = cur.execute(sql.SQL("SELECT {} FROM {}").format(names, sql.Identifier(table))).fetchall()
-    if table in MAY_HAVE_MORE:  # compare the keys; for people also that every revoke is still there
+        copied = [tuple(float(v) if isinstance(v, Decimal) else v for v in r)
+                  for r in cur.execute(sql.SQL("SELECT {} FROM {}").format(names, sql.Identifier(table)))]
+    if table in MERGE:  # compare the keys; for people also that every revoke is still there
         ids = {r[0] for r in copied}
         same = all(r[0] in ids for r in src.rows)
         if table == "allowed_users":
@@ -441,39 +1036,48 @@ def copy_table(conn: Conn, table: str, src: Source, report: Report) -> None:
     extra = f" (+{len(copied) - len(src.rows)} only in PostgreSQL)" if same and len(copied) != len(src.rows) else ""
     report.lines.append(f"{table:17} sqlite={len(src.rows):<7} postgres={len(copied):<7} {'ok' + extra if same else 'DIFFERENT'}{sums}")
     if not same:
-        report.problems.append(f"{table}: PostgreSQL already holds other rows")
-
-
-def move_id_counters(conn: Conn, tables: list[str]) -> None:
-    """Rows came with their old ids: the next generated id must be larger than all of them."""
-    for table in tables:
-        found = conn.execute("SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
-                             "AND table_name = %s AND column_name = 'id' AND is_identity = 'YES'", (table,)).fetchone()
-        if found:
-            conn.execute(sql.SQL("SELECT setval(pg_get_serial_sequence({}, 'id'), MAX(id)) FROM {} HAVING MAX(id) IS NOT NULL")
-                         .format(sql.Literal(table), sql.Identifier(table)))
+        report.problems.append(f"{table}: the rows in PostgreSQL are not the rows of the SQLite file")
 
 
 def copy(sqlite_path: Path, url: str) -> Report:
-    """Copy everything in one transaction.
+    """Move everything in one transaction, or, when this file has been moved already, only compare.
 
     Raises:
         CopyRefused: something does not match; nothing was written. ``args[0]`` is the report.
     """
     source = read_sqlite(sqlite_path)
+    mark = fingerprint(source)
     report = Report()
     conn = connect(url)
     try:
         with conn.transaction():
-            create_tables(conn)
+            conn.execute("SELECT pg_advisory_xact_lock(7203393)")  # two runs at once: the second one waits, then compares
+            if target_columns(conn, "sqlite_import"):
+                if conn.execute("SELECT 1 FROM sqlite_import WHERE fingerprint = %s", (mark,)).fetchone() is None:
+                    raise refuse("another SQLite file was moved into this database before")
+            else:
+                create_tables(conn)
+                check_target(conn, source, report)
+                if report.problems:
+                    raise CopyRefused(report)
+                insert_all(conn, source)
+                move_id_counters(conn, source)
+                conn.execute("INSERT INTO sqlite_import(fingerprint) VALUES (%s)", (mark,))
             for table, src in source.items():
-                copy_table(conn, table, src, report)
+                compare(conn, table, src, report)
             if report.problems:
                 raise CopyRefused(report)
-            move_id_counters(conn, list(source))
         return report
     finally:
         conn.close()
+
+
+def describe(exc: sqlite3.Error | psycopg.Error) -> str:
+    """An error without its message: the driver quotes row values there."""
+    if isinstance(exc, psycopg.Error):
+        parts = [type(exc).__name__, exc.sqlstate, exc.diag.table_name, exc.diag.column_name, exc.diag.constraint_name]
+        return " ".join(p for p in parts if p)
+    return f"{type(exc).__name__} {getattr(exc, 'sqlite_errorname', '')}".strip()
 
 
 def main(argv: list[str]) -> int:
@@ -491,14 +1095,12 @@ def main(argv: list[str]) -> int:
     except CopyRefused as exc:
         report = exc.args[0]
     except (sqlite3.Error, psycopg.Error) as exc:
-        logger.error("%s: %s", type(exc).__name__, str(exc).splitlines()[0] if str(exc) else "")
-        logger.error("nothing was written to PostgreSQL")
-        return 1
+        report = Report(problems=[describe(exc)])
     print("\n".join(report.lines))
-    for problem in report.problems:
-        logger.error(problem)
     if report.problems:
-        logger.error("nothing was written to PostgreSQL")
+        for problem in report.problems:
+            logger.error(problem)
+        logger.error("refused, nothing was written to PostgreSQL")
         return 1
     print("all tables match")
     return 0
@@ -511,7 +1113,7 @@ if __name__ == "__main__":
 `tests/test_sqlite_to_postgres.py`:
 
 ```python
-"""The one-time SQLite -> PostgreSQL copy: every row arrives, a repeat changes nothing, newer numbers are never touched."""
+"""The one-time SQLite -> PostgreSQL copy: every row arrives, a repeat only compares, newer numbers are never touched."""
 
 from __future__ import annotations
 
@@ -523,6 +1125,7 @@ import pytest
 
 from app import auth
 from app.db import connect, migrate
+from tools import sqlite_to_postgres
 from tools.sqlite_to_postgres import CopyRefused, copy
 
 BIG_ID, GONE = 5_000_000_000, 111
@@ -561,6 +1164,12 @@ def old(tmp_path: Path) -> Path:
     return path
 
 
+def add_to(path: Path, script: str) -> None:
+    db = sqlite3.connect(path)
+    db.executescript(script)
+    db.close()
+
+
 def test_copy_keeps_everything_and_can_be_repeated(old: Path, pg_url: str) -> None:
     before = hashlib.sha256(old.read_bytes()).hexdigest()
     first = copy(old, pg_url)
@@ -577,27 +1186,36 @@ def test_copy_keeps_everything_and_can_be_repeated(old: Path, pg_url: str) -> No
     conn.close()
 
 
-def test_copy_refuses_when_postgres_has_newer_data(old: Path, pg_url: str) -> None:
+def test_repeat_never_writes(old: Path, pg_url: str) -> None:
     copy(old, pg_url)
     conn = connect(pg_url)
     migrate(conn, [BIG_ID, 333])  # the new dashboard was started: the code's titles and a new person
     conn.execute("UPDATE allowed_users SET revoked_at='2026-03-05 00:00:00' WHERE tg_id=%s", (BIG_ID,))
     copy(old, pg_url)
     assert not auth.is_allowed(conn, BIG_ID) and auth.is_allowed(conn, 333)  # access is never given back
-    conn.execute("UPDATE metric_values SET value=999 WHERE day='2026-03-01'")
+    conn.execute("DELETE FROM metric_values WHERE day='2026-03-01'")
     with pytest.raises(CopyRefused) as refused:
         copy(old, pg_url)
     assert "metric_values" in refused.value.args[0].problems[0]
-    assert conn.execute("SELECT value FROM metric_values WHERE day='2026-03-01'").fetchone() == {"value": 999}
+    assert conn.execute("SELECT COUNT(*) AS n FROM metric_values WHERE day='2026-03-01'").fetchone() == {"n": 0}  # not put back
+    add_to(old, "INSERT INTO metric_values(key, day, value, source) VALUES ('sales.revenue', '2026-03-03', 5, 'crm')")
+    with pytest.raises(CopyRefused, match="another SQLite file"):
+        copy(old, pg_url)
+    conn.close()
+
+
+def test_first_copy_refuses_a_database_with_numbers(old: Path, pg_url: str) -> None:
+    conn = connect(pg_url)
+    migrate(conn, [])
+    conn.execute("INSERT INTO metric_values(key, day, value, source) VALUES ('sales.revenue', '2026-04-01', 1, 'crm')")
+    with pytest.raises(CopyRefused, match="already holds rows"):
+        copy(old, pg_url)
+    assert conn.execute("SELECT COUNT(*) AS n FROM metric_values").fetchone() == {"n": 1}
     conn.close()
 
 
 def test_copy_refuses_an_unknown_table_with_rows(old: Path, pg_url: str) -> None:
-    db = sqlite3.connect(old)
-    db.execute("CREATE TABLE my_notes (id INTEGER PRIMARY KEY, note TEXT)")
-    db.execute("INSERT INTO my_notes(note) VALUES ('важно')")
-    db.commit()
-    db.close()
+    add_to(old, "CREATE TABLE my_notes (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO my_notes(note) VALUES ('важно')")
     conn = connect(pg_url)
     with pytest.raises(CopyRefused):
         copy(old, pg_url)
@@ -605,9 +1223,93 @@ def test_copy_refuses_an_unknown_table_with_rows(old: Path, pg_url: str) -> None
     conn.execute("CREATE TABLE my_notes (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, note TEXT)")
     assert any(line.startswith("my_notes") and " ok" in line for line in copy(old, pg_url).lines)
     conn.close()
+
+
+def test_own_tables_with_foreign_keys_and_without_a_unique_key(old: Path, pg_url: str) -> None:
+    add_to(old, """
+        CREATE TABLE z_parents (id INTEGER PRIMARY KEY, boss INTEGER REFERENCES z_parents(id));
+        CREATE TABLE a_children (parent INTEGER REFERENCES z_parents(id), note TEXT);
+        INSERT INTO z_parents VALUES (1, 2), (2, NULL);
+        INSERT INTO a_children VALUES (1, 'дважды'), (1, 'дважды'), (2, NULL)""")
+    conn = connect(pg_url)
+    conn.execute("CREATE TABLE z_parents (id BIGINT PRIMARY KEY, boss BIGINT REFERENCES z_parents(id));"
+                 "CREATE TABLE a_children (parent BIGINT REFERENCES z_parents(id), note TEXT)")
+    first = copy(old, pg_url)  # «a_children» sorts before its parent, a parent row refers to a later one
+    assert copy(old, pg_url).lines == first.lines  # no unique key: a second import would have doubled the rows
+    assert conn.execute("SELECT COUNT(*) AS n FROM a_children").fetchone() == {"n": 3}
+    kinds = conn.execute("SELECT DISTINCT condeferrable AS d FROM pg_constraint WHERE contype='f' "
+                         "AND connamespace=current_schema()::regnamespace").fetchall()
+    assert kinds == [{"d": False}]  # the constraints are as strict as before
+    conn.close()
+
+
+def test_a_row_without_its_parent_is_refused(old: Path, pg_url: str) -> None:
+    add_to(old, "INSERT INTO metric_values(key, day, value, source) VALUES ('no.such', '2026-03-01', 1, 'crm')")
+    with pytest.raises(sqlite_to_postgres.psycopg.errors.ForeignKeyViolation):
+        copy(old, pg_url)
+    conn = connect(pg_url)
+    assert conn.execute("SELECT to_regclass('metric_values') AS t").fetchone() == {"t": None}
+    conn.close()
+
+
+COUNTED = """
+CREATE TABLE counted (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT);
+INSERT INTO counted VALUES (700, 'удалена'); DELETE FROM counted; INSERT INTO counted VALUES (5, 'осталась');
+CREATE TABLE zero (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO zero VALUES (0, 'ноль');
+CREATE TABLE ahead (id INTEGER PRIMARY KEY, note TEXT); INSERT INTO ahead VALUES (3, 'три')
+"""
+
+
+@pytest.fixture()
+def counted(old: Path, pg_url: str) -> Path:
+    """Own tables whose id counters are easy to spoil: a deleted last row, the id 0, a counter that is already ahead."""
+    add_to(old, COUNTED)
+    conn = connect(pg_url)
+    for name in ("counted", "zero", "ahead"):
+        conn.execute(f"CREATE TABLE {name} (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, note TEXT)")
+    conn.execute("ALTER TABLE ahead ALTER COLUMN id RESTART WITH 50")
+    conn.close()
+    return old
+
+
+def test_id_counters_never_go_back(counted: Path, pg_url: str) -> None:
+    copy(counted, pg_url)
+    conn = connect(pg_url)
+    fresh = [conn.execute(f"INSERT INTO {name}(note) VALUES ('x') RETURNING id").fetchone()["id"] for name in ("counted", "zero", "ahead")]
+    assert fresh == [701, 1, 50]
+    conn.close()
+
+
+def test_a_refused_copy_leaves_the_id_counters_alone(counted: Path, pg_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sqlite_to_postgres, "compare", lambda conn, table, src, report: report.problems.append("broken"))
+    with pytest.raises(CopyRefused):
+        copy(counted, pg_url)
+    conn = connect(pg_url)
+    assert conn.execute("SELECT last_value, is_called FROM counted_id_seq").fetchone() == {"last_value": 1, "is_called": False}
+    conn.close()
+
+
+def test_text_that_postgres_cannot_hold_is_named_and_never_printed(
+        old: Path, pg_url: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture) -> None:
+    add_to(old, "UPDATE metric_values SET dim = 'СЕКРЕТ' || char(0) WHERE dim = 'сайт'")
+    monkeypatch.setenv("DATABASE_URL", pg_url)
+    assert sqlite_to_postgres.main([str(old)]) == 1
+    assert "metric_values.dim: 1 values" in caplog.text
+    add_to(old, "UPDATE metric_values SET dim = 'СЕКРЕТ' WHERE dim LIKE 'СЕКРЕТ%'; UPDATE metric_defs SET unit = 'СЕКРЕТ'")
+    assert sqlite_to_postgres.main([str(old)]) == 1  # the CHECK of PostgreSQL refuses; the driver would quote the row
+    assert "metric_defs: PostgreSQL did not accept the rows (CheckViolation 23514" in caplog.text
+    assert "СЕКРЕТ" not in caplog.text + capsys.readouterr().out
+
+
+def test_a_damaged_file_is_refused(old: Path, pg_url: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    add_to(old, "PRAGMA journal_mode=DELETE; CREATE INDEX by_source ON metric_values(source); PRAGMA writable_schema=ON; "
+                "UPDATE sqlite_master SET sql = 'CREATE INDEX by_source ON metric_values(day)' WHERE name = 'by_source'")
+    monkeypatch.setenv("DATABASE_URL", pg_url)  # the file opens and reads, only integrity_check sees the broken index
+    assert sqlite_to_postgres.main([str(old)]) == 1 and "damaged" in caplog.text
 ```
 
-После переезда оба файла можно удалить из проекта.
+После переезда эти четыре файла можно удалить из проекта.
 
 ## 8. Когда нужен Supabase
 
@@ -617,15 +1319,17 @@ def test_copy_refuses_an_unknown_table_with_rows(old: Path, pg_url: str) -> None
 - дайте дашборду свою роль без прав суперпользователя и свою схему (`CREATE SCHEMA dashboard AUTHORIZATION dashboard; ALTER ROLE dashboard SET search_path = dashboard;`), а не пароль роли `postgres`;
 - порт базы откройте только на `127.0.0.1` и подключайтесь прямо к базе, не через пулер в режиме «транзакция»;
 - схему `dashboard` не добавляйте в `PGRST_DB_SCHEMAS`, иначе она откроется через REST API;
-- `create_db.sh` и вход без пароля через сокет здесь не подойдут: `DATABASE_URL` впишите в `backend.env` и `alerts.env` сами, а для копии задайте `pg_dump` переменные `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD` в отдельном файле с правами 600 и параметр `--schema=dashboard`.
+- `create_db.sh`, `restore_check.sh` и вход без пароля через сокет здесь не подойдут: `DATABASE_URL` впишите в `backend.env` и `alerts.env` сами, из `dashboard-backup.service` уберите строку `PGCLUSTER`, а для копии задайте `pg_dump` переменные `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD` в отдельном файле с правами 600 и параметр `--schema=dashboard`.
 
 ## 9. Если не работает
 
 | Что видно | Причина и что делать |
 |---|---|
 | `missing settings: DATABASE_URL` | в `backend.env` нет адреса базы: запустите `create_db.sh` |
-| `DATABASE_URL must start with postgresql://` или `is not a valid PostgreSQL address` | адрес набран с ошибкой. Не правьте руками: удалите строку и запустите `create_db.sh` |
-| `connection refused` | PostgreSQL не запущен или порт другой: `systemctl status postgresql`, `sudo -u postgres psql -Atc 'SHOW port'` |
+| `DATABASE_URL must start with postgresql://` или `is not a valid PostgreSQL address` | адрес набран с ошибкой. Верните его вид: `postgresql://dashboard:<пароль>@127.0.0.1:<порт>/dashboard`; если пароль потерян, впишите любой и запустите `create_db.sh --new-password` |
+| `connection refused` | PostgreSQL не запущен или порт другой: `pg_lsclusters`, `systemctl status postgresql@17-main` |
+| `STOP: «dashboard» already exists` | имя занято, скрипт ничего не изменил: раздел 3 |
+| `PostgreSQL already holds rows that did not come from this file` | в базу уже пришли данные мимо переноса, скрипт ничего не записал: раздел 7, «Новая попытка» |
 | `password authentication failed` | пароль в файле не тот, что у роли. Новый пароль – раздел 3 |
 | `Peer authentication failed` | команда запущена не от пользователя `dashboard`: нужна `sudo -u dashboard ...` |
 | `the connection is closed` | в своём коде осталось `with conn:`, нужно `with conn.transaction():` |
@@ -637,12 +1341,12 @@ def test_copy_refuses_an_unknown_table_with_rows(old: Path, pg_url: str) -> None
 ## 10. Готово, когда
 
 - [ ] Все тесты проходят на PostgreSQL, «skipped» нет.
-- [ ] `sudo ss -ltnp | grep postgres` показывает только `127.0.0.1`; с другого компьютера `nc -vz <адрес сервера> 5432` не соединяется.
+- [ ] `sudo ss -ltnp | grep postgres` показывает только `127.0.0.1` и `[::1]`; с другого компьютера `nc -vz <адрес сервера> 5432` не соединяется. Если на сервере есть другой PostgreSQL, он не перезапускался и не менялся.
 - [ ] Роль `dashboard` – не суперпользователь (`f|f|f`), база `dashboard` принадлежит ей.
 - [ ] `DATABASE_URL` с паролем – только в `/etc/dashboard/backend.env`, права 600. `git grep postgresql://` в проекте находит только примеры без пароля.
 - [ ] Повторный запуск приложения ничего не ломает.
 - [ ] Сборщик отправил данные, сумма за 7 дней в `psql` совпала с экраном.
-- [ ] Копия `pg_dump` снимается по таймеру, увозится с сервера, восстановление в пустую базу проверено.
+- [ ] Копия `pg_dump` снимается по таймеру и увозится с сервера в закрытую папку, `restore_check.sh` ответил `restore ok`. Копия файлов настроек лежит там, где владелец хранит пароли.
 - [ ] Если был переезд: `all tables match` дважды, экраны совпали со снятыми до переезда.
 - [ ] Владельцу сказано: где лежат копии, как посмотреть таблицы, как вернуться назад.
 
@@ -652,23 +1356,25 @@ def test_copy_refuses_an_unknown_table_with_rows(old: Path, pg_url: str) -> None
 
 **Переезд с SQLite:**
 
-> Обнови скилл telegram-dashboard-miniapp и переведи мой дашборд с SQLite на PostgreSQL по `references/postgres.md`, раздел 7, по шагам. Supabase не ставь. Сначала покажи план, зелёные тесты и скажи, на сколько остановится дашборд, и дождись моего «да». Мои метрики, экраны и сборщики не меняй. После переноса покажи вывод сверки по таблицам и сравни экраны «до» и «после». Старую базу не удаляй. Пароли в чат не выводи.
+> Обнови скилл telegram-dashboard-miniapp и переведи мой дашборд с SQLite на PostgreSQL по `references/postgres.md`, раздел 7, по шагам. Supabase не ставь. Сначала покажи план, зелёные тесты и вывод репетиции (`move_sqlite.sh check`), скажи, на сколько остановится дашборд, и дождись моего «да». Второе «да» спроси перед включением сборщиков, когда сравнишь экраны. Мои метрики, экраны и сборщики не меняй. После переноса покажи вывод сверки по таблицам. Если любой скрипт напечатал `STOP`, остановись и скажи мне. Старую базу не удаляй. Пароли в чат не выводи.
 
 **Проверить копии:**
 
-> Проверь резервную копию дашборда по `references/postgres.md`, раздел 5: восстанови её в пустую базу, сравни число строк и сумму с рабочей, покажи результат и удали проверочную базу.
+> Проверь резервную копию дашборда по `references/postgres.md`, раздел 5: запусти `restore_check.sh` и покажи результат. Скажи, где лежат копии и есть ли копия файлов настроек. Сами настройки в чат не выводи.
 
 ## 12. Что проверено, что нет
 
-Проверено запуском на настоящем PostgreSQL 17 (Mac, временный сервер на `127.0.0.1`, правила входа как в пакетах Ubuntu и Debian):
-- все тесты из `starter.md`, `web-login.md`, `alerts.md` и тест переноса: пропущенных нет;
-- `create_db.sh` (пути и запуск от `postgres` заменены под Mac): роль без лишних прав, вход по паролю, файл с правами 600, пароля нет ни на экране, ни в журнале сервера при полном журналировании, повторный запуск ничего не меняет;
-- переезд: старая версия из истории репозитория (со входом из браузера и сводкой) с годом чисел, копейками, русским текстом, пустыми значениями и 10-значным Telegram-id. Перенос запущен дважды, строки и суммы равны, файл SQLite не изменился, 12 ответов API за 7, 30 и 90 дней у старой и новой версии совпали, прежние вход и ключ сборщика работают;
-- `pg_dump` без пароля через сокет, восстановление в пустую базу обоими способами из раздела 5, роль `dashboard_view` читает и не может удалить;
-- код ломали на пробу (типы, транзакции, порядок строк, сверка, отзыв доступа): каждый раз падал хотя бы один тест.
+Проверено запуском на настоящем PostgreSQL 17 (Mac, временный сервер):
+- все тесты из `starter.md`, `web-login.md`, `alerts.md` и тесты переезда: пропущенных нет;
+- серверные скрипты `create_db.sh`, `restore_check.sh`, `move_sqlite.sh` – в песочнице: база настоящая, а systemd, права root и системные папки подставные. Занятое имя роли или базы не меняется, незаконченная работа убирается, чужая база не удаляется;
+- `create_db.sh` отдельно на сервере с парольным входом (SCRAM) и полным журналом: вход по паролю работает, пароля в журнале нет;
+- переезд целиком: `check`, `switch`, `open`, `back`, в том числе после обрыва и после новых данных; база берётся у работающей службы, а не из стандартного места;
+- перенос: связанные таблицы в любом порядке, таблица без уникального ключа, повторный запуск, счётчики id, повреждённый файл, недопустимый текст.
+
+Сверено с официальной страницей: команды установки для Ubuntu (30.12.2026).
 
 Не проверено:
-- установка пакетов через `apt` и репозиторий PGDG: команды записаны по памяти, официальная страница в этой работе не открывалась;
-- службы и таймеры systemd, команды `systemctl`, `runuser`, `rsync` и шаги возврата на живом сервере;
+- всё это на живом сервере Ubuntu: `apt`, `pg_lsclusters` и параметр `--cluster`, службы и таймеры systemd, `runuser`, `rsync`;
+- установка на Debian;
 - Adminer, `php` и SSH-туннель; копирование на другую машину;
 - подключение к Supabase.

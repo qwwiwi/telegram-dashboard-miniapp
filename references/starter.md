@@ -25,8 +25,9 @@ dashboard/
   collectors/push_example.py   пример сборщика (+ демо-данные)
   tools/with_pg.sh             временный PostgreSQL для тестов и демо-экрана: поднять, выполнить команду, удалить
   tools/dev_server.py          экран в обычном браузере с подставным пользователем
-  tests/conftest.py  tests/test_dashboard.py  tests/test_bot.py
-  deploy/           create_db.sh (роль и база на сервере), Caddyfile, systemd-службы и таймеры
+  tests/conftest.py  tests/test_dashboard.py  tests/test_bot.py  tests/test_deploy.py
+  deploy/           create_db.sh (роль и база на сервере), restore_check.sh (проверка копии), Caddyfile,
+                    systemd-службы и таймеры
 ```
 
 ## 2. Первый запуск на своём компьютере
@@ -487,7 +488,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Iterator
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -562,10 +563,9 @@ def current_user(request: Request, conn: Conn = Depends(get_conn),
     return tg_id
 
 
-def ingest_key(request: Request, conn: Conn = Depends(get_conn), t: float = Depends(now_ts),
-               settings: Settings = Depends(get_settings)) -> str:
+def ingest_key(request: Request, conn: Conn = Depends(get_conn), t: float = Depends(now_ts)) -> str:
     """The name of the ingest key presented as a Bearer token; 401 when unknown or revoked."""
-    stamp = datetime.fromtimestamp(t, settings.tz).strftime("%Y-%m-%d %H:%M:%S")
+    stamp = datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     name = auth.ingest_key_name(conn, auth.bearer(request.headers.get("authorization")), stamp)
     if name is None:
         logger.warning("ingest: bad key")
@@ -982,15 +982,15 @@ start();
 
 Мини-приложение открывается двумя способами, и оба нужны:
 - **кнопка под сообщением** (`web_app` в inline-клавиатуре): бот присылает её на `/start`;
-- **кнопка меню** рядом с полем ввода: `python bot/bot.py set-menu` вызывает метод Bot API `setChatMenuButton` для каждого id из списка. То же можно сделать в BotFather (раздел настроек бота, пункт про кнопку меню; названия пунктов в BotFather могут отличаться).
+- **кнопка меню** рядом с полем ввода: `python -m bot.bot set-menu` вызывает метод Bot API `setChatMenuButton` для каждого id из списка. То же можно сделать в BotFather (раздел настроек бота, пункт про кнопку меню; названия пунктов в BotFather могут отличаться).
 
 Адрес мини-приложения должен быть HTTPS.
 
 ```python
 """The bot: answers /start with a button that opens the Mini App, for allowlisted people only.
 
-Run:  python bot/bot.py            (long polling, keep it running as a service)
-      python bot/bot.py set-menu   (one-off: puts the «Дашборд» button next to the message field of each allowed chat)
+Run:  python -m bot.bot            (from the project folder; long polling, keep it running as a service)
+      python -m bot.bot set-menu   (one-off: puts the «Дашборд» button next to the message field of each allowed chat)
 Environment: BOT_TOKEN, ALLOWED_TG_IDS, PUBLIC_URL (https://..., the address where the dashboard is served).
 Only the standard library is used. The token is part of the Bot API URL and is never logged.
 """
@@ -1249,7 +1249,7 @@ LC_ALL=C "$bin/pg_ctl" -D "$tmp/data" -w -l "$tmp/server.log" \
   -o "-c listen_addresses='' -c unix_socket_directories='$tmp' -c fsync=off" start >/dev/null \
   || { cat "$tmp/server.log" >&2; exit 1; }
 
-export TEST_DATABASE_URL="postgresql:///postgres?host=$tmp&user=postgres"
+export PG_BIN="$bin" TEST_DATABASE_URL="postgresql:///postgres?host=$tmp&user=postgres"
 "$@"
 ```
 
@@ -1523,6 +1523,18 @@ def test_ingest_needs_a_known_key(env: tuple[TestClient, Settings]) -> None:
     assert stored == auth.sha256_hex(key) and key not in stored  # only the hash is kept
 
 
+def test_key_stamps_are_utc(pg_url: str) -> None:
+    settings = Settings(bot_token=BOT_TOKEN, session_secret=b"s" * 40, allowed_tg_ids=frozenset({OWNER}),
+                        database_url=pg_url, tz=ZoneInfo("Asia/Tokyo"))
+    app = create_app(settings)
+    app.state.clock = lambda: 1_790_730_000.0  # 2026-09-30 01:00:00 UTC
+    headers = {"Authorization": f"Bearer {make_key(settings)}"}
+    assert TestClient(app).post("/ingest", json={"source": "t", "rows": []}, headers=headers).status_code == 200
+    conn = connect(pg_url)
+    assert conn.execute("SELECT last_used_at AS at FROM ingest_keys").fetchone() == {"at": "2026-09-30 01:00:00"}
+    conn.close()
+
+
 def test_ingest_is_idempotent_and_validated(env: tuple[TestClient, Settings]) -> None:
     client, settings = env
     h = {"Authorization": f"Bearer {make_key(settings)}"}
@@ -1695,17 +1707,203 @@ def test_menu_button_is_a_web_app(sent: list[tuple[str, dict[str, Any]]]) -> Non
     assert body["menu_button"]["type"] == "web_app" and body["menu_button"]["web_app"]["url"] == URL
 ```
 
+### `tests/test_deploy.py`
+
+Проверяет серверные скрипты из `deploy/` на временной базе. Папки `/etc`, `/opt`, права root и systemd в нём подставные, поэтому тест безопасен на любом компьютере.
+
+```python
+"""The server scripts of deploy/ in a sandbox: a real PostgreSQL, but /etc, /opt, root and systemd are replaced."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
+
+import psycopg
+import pytest
+from psycopg import conninfo
+
+ROOT = Path(__file__).resolve().parent.parent
+# Commands that need root or systemd. «runuser -u NAME -- command» runs the command as the PostgreSQL role NAME.
+FAKES = {
+    "id": "echo 0",
+    "chown": "exit 0",
+    "tac": "exec sed '1!G;h;$!d' \"$@\"",
+    "runuser": 'user="$2"; shift 3; PGUSER="$user" exec "$@"',
+    "systemctl": """
+last="${*: -1}"
+case "$last" in *.*) unit="$SANDBOX/active/$last" ;; *) unit="$SANDBOX/active/$last.service" ;; esac
+case "$1" in
+  start) touch "$unit" ;;
+  stop) rm -f "$unit" ;;
+  show) echo 77 ;;
+  is-active)
+    if [ -e "$unit" ]; then answer=active; else answer=inactive; fi
+    [ "$2" = --quiet ] || echo "$answer"
+    [ "$answer" = active ] ;;
+esac""",
+}
+# create_db.sh logs in over 127.0.0.1; the throwaway server has only a socket, so psql loses -h and -p here.
+NO_NETWORK = 'a=(); while [ $# -gt 0 ]; do case "$1" in -h|-p) shift 2 ;; *) a+=("$1"); shift ;; esac; done; set -- "${a[@]}"'
+
+
+class Server:
+    """A folder that plays the server's root, and a PATH where the dangerous commands are replaced."""
+
+    def __init__(self, root: Path, base: str) -> None:
+        self.root, self.base = root, base
+        self.address = conninfo.conninfo_to_dict(base)
+        bin_dir = root / "bin"
+        for folder in (bin_dir, root / "active", root / "etc/dashboard", root / "opt", root / "root", root / "var/tmp"):
+            folder.mkdir(parents=True)
+        for name, body in FAKES.items():
+            self.script(bin_dir / name, body)
+        real = Path(os.environ["PG_BIN"])
+        for name in ("psql", "createdb", "dropdb", "pg_restore", "pg_dump"):  # always the throwaway server
+            self.script(bin_dir / name, f'export PGHOST="{self.address["host"]}"\n{NO_NETWORK if name == "psql" else ""}\n'
+                                        f'exec "{real / name}" "$@"')
+        self.env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "SANDBOX": str(root)}
+
+    @staticmethod
+    def script(path: Path, body: str) -> None:
+        path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+        path.chmod(0o755)
+
+    def run(self, name: str, *args: str) -> subprocess.CompletedProcess[str]:
+        """Run a script of deploy/ with every absolute server path moved into the sandbox."""
+        text = (ROOT / "deploy" / name).read_text(encoding="utf-8")
+        for top in ("/etc/", "/opt/", "/root/", "/var/", "/proc/"):
+            text = text.replace(top, f"{self.root}{top}")
+        path = self.root / name
+        path.write_text(text, encoding="utf-8")
+        return subprocess.run(["bash", str(path), *args], env=self.env, capture_output=True, text=True, timeout=120)
+
+    def sql(self, query: str, db: str = "postgres") -> list[tuple[object, ...]]:
+        with psycopg.connect(conninfo.make_conninfo(self.base, dbname=db), autocommit=True) as conn:
+            cur = conn.execute(query)
+            return cur.fetchall() if cur.description else []
+
+    def databases(self) -> set[object]:
+        return {r[0] for r in self.sql("SELECT datname FROM pg_database")}
+
+
+@pytest.fixture()
+def server() -> Iterator[Server]:
+    base = os.environ.get("TEST_DATABASE_URL", "")
+    if not base or not os.environ.get("PG_BIN"):
+        pytest.fail("run the tests through tools/with_pg.sh", pytrace=False)
+    root = Path(tempfile.mkdtemp(prefix="dash", dir="/tmp")).resolve()  # short: a unix socket path has a length limit
+    made = Server(root, base)
+    names = "SELECT datname FROM pg_database WHERE datname LIKE 'dashboard%' UNION SELECT rolname FROM pg_roles WHERE rolname='dashboard'"
+    assert made.sql(names) == [], "not a throwaway PostgreSQL"
+    try:
+        yield made
+    finally:
+        for name in made.databases():
+            if str(name).startswith("dashboard"):
+                made.sql(f'DROP DATABASE "{name}" WITH (FORCE)')
+        made.sql("DROP ROLE IF EXISTS dashboard")
+        shutil.rmtree(root)
+
+
+def settings(server: Server) -> Path:
+    path = server.root / "etc/dashboard/backend.env"
+    path.write_text("BOT_TOKEN=1:x\nCURRENCY=₽\n", encoding="utf-8")
+    return path
+
+
+def test_create_db_makes_its_own_role_and_database(server: Server) -> None:
+    env_file = settings(server)
+    done = server.run("create_db.sh")
+    assert done.returncode == 0, done.stderr
+    lines = env_file.read_text(encoding="utf-8").splitlines()
+    assert lines[:2] == ["BOT_TOKEN=1:x", "CURRENCY=₽"] and lines[2].startswith("DATABASE_URL=postgresql://dashboard:")
+    password = lines[2].split(":")[2].split("@")[0]
+    assert env_file.stat().st_mode & 0o777 == 0o600 and len(password) == 48
+    assert password not in done.stdout + done.stderr
+    assert server.sql("SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname='dashboard'") == [(False,) * 3]
+    assert server.run("create_db.sh").returncode == 0 and env_file.read_text(encoding="utf-8").splitlines() == lines  # repeat
+    before = server.sql("SELECT rolpassword FROM pg_authid WHERE rolname='dashboard'")
+    changed = server.run("create_db.sh", "--new-password")
+    assert changed.returncode == 0, changed.stderr
+    assert password not in env_file.read_text(encoding="utf-8")
+    assert server.sql("SELECT rolpassword FROM pg_authid WHERE rolname='dashboard'") != before
+    assert [p.name for p in env_file.parent.iterdir()] == ["backend.env"]  # no temporary files with the password
+
+
+@pytest.mark.parametrize("taken", ["CREATE ROLE dashboard LOGIN PASSWORD 'theirs'", "CREATE DATABASE dashboard"])
+def test_create_db_never_touches_a_foreign_role_or_database(server: Server, taken: str) -> None:
+    env_file = settings(server)
+    server.sql(taken)
+    state = ("SELECT (SELECT rolpassword FROM pg_authid WHERE rolname='dashboard'), "
+             "(SELECT datacl::text FROM pg_database WHERE datname='dashboard'), "
+             "(SELECT count(*) FROM pg_roles WHERE rolname='dashboard'), (SELECT count(*) FROM pg_database WHERE datname='dashboard')")
+    before = server.sql(state)
+    done = server.run("create_db.sh")
+    assert done.returncode != 0 and "STOP" in done.stderr
+    assert server.sql(state) == before and "DATABASE_URL" not in env_file.read_text(encoding="utf-8")
+    assert server.run("create_db.sh", "--new-password").returncode != 0 and server.sql(state) == before
+
+
+def test_create_db_undoes_its_own_half_done_work(server: Server) -> None:
+    settings(server)
+    server.script(server.root / "bin/chown", "exit 1")  # a failure after the role and the database were made
+    assert server.run("create_db.sh").returncode != 0
+    assert "dashboard" not in server.databases() and server.sql("SELECT 1 FROM pg_roles WHERE rolname='dashboard'") == []
+
+
+def test_restore_check_uses_its_own_database_and_stops_on_errors(server: Server) -> None:
+    settings(server)
+    assert server.run("create_db.sh").returncode == 0
+    server.sql("CREATE TABLE metric_values (value float8); INSERT INTO metric_values VALUES (0.5), (2);"
+               "CREATE TABLE allowed_users (revoked_at text); CREATE TABLE ingest_keys (revoked_at text)", "dashboard")
+    dump = server.root / "copy.dump"
+    subprocess.run([str(server.root / "bin/pg_dump"), "-U", "postgres", "-Fc", "-f", str(dump), "dashboard"], check=True)
+    server.sql("CREATE DATABASE dashboard_theirs")
+    before = server.databases()
+    good = server.run("restore_check.sh", str(dump))
+    assert good.returncode == 0 and "restore ok" in good.stdout, good.stderr
+    server.sql("INSERT INTO metric_values VALUES (1)", "dashboard")
+    assert server.run("restore_check.sh", str(dump)).returncode == 1  # different numbers
+    dump.write_bytes(dump.read_bytes()[:-40])
+    assert server.run("restore_check.sh", str(dump)).returncode != 0  # a broken copy
+    server.script(server.root / "bin/createdb", "echo 'already exists' >&2; exit 1")
+    server.script(server.root / "bin/dropdb", 'echo "$@" >>"$SANDBOX/dropped"')
+    assert server.run("restore_check.sh", str(dump)).returncode != 0
+    assert not (server.root / "dropped").exists()  # what this run did not create, it does not drop
+    assert server.databases() == before
+```
+
 ## 10. Деплой: службы и HTTPS
 
-Нужны: сервер на Linux с systemd (Ubuntu или Debian), домен с записью A на адрес сервера, открытые порты 80 и 443. Выполняйте только после «да» владельца.
+Нужны: сервер на Linux с systemd, домен с записью A на адрес сервера, открытые порты 80 и 443. Выполняйте только после «да» владельца.
+
+**Что должно быть на сервере**
+
+```bash
+sudo apt update && sudo apt install -y python3-venv rsync curl
+python3 -c 'import sys; print(sys.version); sys.exit(sys.version_info < (3, 12))' || echo "STOP: Python 3.12+ is needed"
+```
+
+В Ubuntu 24.04 и новее Python подходит. В Ubuntu 22.04 системный Python старше (3.10): остановитесь и решите с владельцем, обновлять ли сервер. Системный Python не подменяйте.
 
 **Пользователь, код, окружение**
 
 ```bash
 sudo useradd --system --home /opt/dashboard --shell /usr/sbin/nologin dashboard
 sudo mkdir -p /opt/dashboard /etc/dashboard
-sudo rsync -a --exclude venv --exclude '*.dump' --exclude __pycache__ ./ /opt/dashboard/
-cd /opt/dashboard && sudo python3 -m venv venv && sudo venv/bin/pip install -r requirements.txt
+```
+
+Команда выкладки (из папки проекта). Она не переносит ничего скрытого (`.env`, `.git`), файлы настроек, ключи, базы и дампы, а всё перенесённое принадлежит root:
+
+```bash
+sudo rsync -a --chown=root:root --chmod=D755,F644 --exclude='.*' --exclude='*.env' --exclude='*.key' --exclude='*.pem' \
+  --exclude='*.db*' --exclude='*.sqlite*' --exclude='*.dump*' --exclude=venv --exclude=__pycache__ ./ /opt/dashboard/
+cd /opt/dashboard && sudo python3 -m venv venv && sudo venv/bin/python -m pip install -r requirements.txt
 ```
 
 Код принадлежит root и доступен службе только на чтение. Данные лежат в PostgreSQL на этом же сервере, резервные копии – в `/var/lib/dashboard/backup`.
@@ -1733,52 +1931,142 @@ done
 sudo bash /opt/dashboard/deploy/create_db.sh
 ```
 
+Скрипт работает только с кластером `17/main`. Если в нём уже есть роль или база `dashboard`, он останавливается и ничего не меняет. Пароль базы создаётся на месте, в PostgreSQL уходит только его проверочный код (SCRAM).
+
 `deploy/create_db.sh`:
 
 ```bash
 #!/usr/bin/env bash
-# Create the dashboard's role and database in the local PostgreSQL and write DATABASE_URL into backend.env.
-# Run on the server:  sudo bash deploy/create_db.sh      Safe to repeat. The generated password is never printed.
+# Create the dashboard's own role and database in the PostgreSQL cluster 17/main and write DATABASE_URL into backend.env.
+#   sudo bash deploy/create_db.sh                  first setup; stops when the name «dashboard» is already taken
+#   sudo bash deploy/create_db.sh --new-password   a new password for the role named in backend.env
+# The password is generated here and never printed; PostgreSQL gets only its SCRAM verifier, not the password itself.
 set -euo pipefail
 
 env_file=/etc/dashboard/backend.env
-if [[ "$(id -u)" -ne 0 ]]; then echo "run as root (sudo)" >&2; exit 2; fi
-if [[ ! -f "$env_file" ]]; then echo "no $env_file: create the settings files first" >&2; exit 2; fi
-if grep -q '^DATABASE_URL=.' "$env_file"; then echo "DATABASE_URL is already set in $env_file, nothing changed"; exit 0; fi
+export PGCLUSTER=17/main  # every PostgreSQL command below talks to this cluster, whatever else runs on the server
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGSERVICE PGPASSWORD PGOPTIONS
+
+stop() { echo "STOP: $1" >&2; exit 1; }
+mode="${1:-create}"
+if [[ "$mode" != create && "$mode" != --new-password ]]; then stop "unknown argument: $mode"; fi
+if [[ "$(id -u)" -ne 0 ]]; then stop "run as root (sudo)"; fi
+if [[ ! -f "$env_file" ]]; then stop "no $env_file: create the settings files first"; fi
+if [[ "$mode" == create ]] && grep -q '^DATABASE_URL=.' "$env_file"; then
+  echo "DATABASE_URL is already set in $env_file, nothing changed"
+  exit 0
+fi
 
 cd /  # the system user postgres may have no access to the current folder
 admin() { runuser -u postgres -- psql -X -q -At -v ON_ERROR_STOP=1 "$@"; }
-port="$(admin -c 'SHOW port')"
-password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+port="$(admin -c 'SHOW port')" || stop "the PostgreSQL cluster $PGCLUSTER does not answer, look at pg_lsclusters"
 
-# The SQL goes through stdin (not the command line), and this session's statements stay out of the server log.
-admin <<SQL
-SET log_statement = 'none';
-SET log_min_error_statement = 'panic';
-SET log_min_duration_statement = -1;
-SELECT 'CREATE ROLE dashboard' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'dashboard') \gexec
-ALTER ROLE dashboard LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$password';
-SELECT 'CREATE DATABASE dashboard OWNER dashboard TEMPLATE template0 ENCODING ''UTF8'' '
-       'LOCALE_PROVIDER builtin BUILTIN_LOCALE ''C.UTF-8'''
- WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'dashboard') \gexec
-REVOKE ALL ON DATABASE dashboard FROM PUBLIC;
-SQL
+if [[ "$mode" == create ]]; then
+  taken="$(admin -c "SELECT 'role' FROM pg_roles WHERE rolname = 'dashboard'
+                     UNION ALL SELECT 'database' FROM pg_database WHERE datname = 'dashboard'" | xargs)"
+  if [[ -n "$taken" ]]; then
+    stop "«dashboard» already exists in cluster $PGCLUSTER ($taken) and was not made by this run. Nothing changed (postgres.md, section 3)"
+  fi
+elif ! grep -Eq "^DATABASE_URL=\"?postgresql://dashboard:[^@]+@127\.0\.0\.1:$port/dashboard\"?\$" "$env_file"; then
+  stop "DATABASE_URL in $env_file is not the role «dashboard» on 127.0.0.1:$port. Nothing changed"
+fi
+
+made_role="" made_db=""
+work="$(mktemp -d "$env_file.XXXXXX")"  # mode 700, next to the settings file
+cleanup() {
+  local code=$?
+  rm -rf "$work"
+  if [[ $code -ne 0 ]]; then  # undo only what this very run has created
+    if [[ -n "$made_db" ]]; then admin -c 'DROP DATABASE dashboard' || true; fi
+    if [[ -n "$made_role" ]]; then admin -c 'DROP ROLE dashboard' || true; fi
+  fi
+}
+trap cleanup EXIT
+
+secret="$(python3 - <<'PY'
+import base64, hashlib, hmac, secrets
+
+password, salt = secrets.token_hex(24), secrets.token_bytes(16)
+salted = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 4096)
+stored = hashlib.sha256(hmac.digest(salted, b"Client Key", "sha256")).digest()
+server = hmac.digest(salted, b"Server Key", "sha256")
+salt64, stored64, server64 = (base64.b64encode(x).decode() for x in (salt, stored, server))
+print(password, f"SCRAM-SHA-256$4096:{salt64}${stored64}:{server64}")
+PY
+)"
+password="${secret%% *}"
+verifier="${secret#* }"
+
+if [[ "$mode" == create ]]; then
+  # CREATE fails when the name appeared a moment ago, so another role or database is never changed.
+  admin <<<"CREATE ROLE dashboard LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD '$verifier'"
+  made_role=yes
+  admin -c "CREATE DATABASE dashboard OWNER dashboard TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C.UTF-8'"
+  made_db=yes
+  admin -c 'REVOKE ALL ON DATABASE dashboard FROM PUBLIC'
+else
+  admin <<<"ALTER ROLE dashboard PASSWORD '$verifier'"
+fi
 
 # Log in the way the dashboard will, before the settings file is changed.
-PGPASSWORD="$password" psql -X -q -At -h 127.0.0.1 -p "$port" -U dashboard -d dashboard -c 'SELECT 1' >/dev/null
+echo "127.0.0.1:$port:dashboard:dashboard:$password" >"$work/pgpass"
+chmod 600 "$work/pgpass"
+PGPASSFILE="$work/pgpass" psql -X -q -At -w -h 127.0.0.1 -p "$port" -U dashboard -d dashboard -c 'SELECT 1' >/dev/null \
+  || stop "the login with the new password failed, $env_file is unchanged"
 
-tmp="$(mktemp "$env_file.XXXXXX")"  # mktemp creates the file with mode 600
-trap 'rm -f "$tmp"' EXIT
 {
   grep -v '^DATABASE_URL=' "$env_file" || true
   echo "DATABASE_URL=postgresql://dashboard:$password@127.0.0.1:$port/dashboard"
-} >"$tmp"
-chown dashboard:dashboard "$tmp"
-mv "$tmp" "$env_file"
-echo "database «dashboard» is ready on 127.0.0.1:$port, DATABASE_URL is written to $env_file"
+} >"$work/env"
+chown dashboard:dashboard "$work/env"
+chmod 600 "$work/env"
+mv "$work/env" "$env_file"
+echo "done: database «dashboard», cluster $PGCLUSTER, 127.0.0.1:$port; DATABASE_URL is written to $env_file"
 ```
 
 Таблицы создаст само приложение при первом запуске. Что делает каждая настройка и как проверить, что база закрыта снаружи, – в `postgres.md`, разделы 2 и 3.
+
+Проверку резервной копии (когда запускать – в `postgres.md`, раздел 5) делает второй скрипт.
+
+`deploy/restore_check.sh`:
+
+```bash
+#!/usr/bin/env bash
+# Prove that a backup can be restored: load it into a new database with a unique name, compare it with the working one,
+# drop it.     sudo bash /opt/dashboard/deploy/restore_check.sh [copy.dump]
+set -euo pipefail
+
+export PGCLUSTER=17/main  # the dashboard's cluster, whatever else runs on the server
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGSERVICE PGPASSWORD PGOPTIONS
+
+dump="${1:-/var/lib/dashboard/backup/dashboard.dump}"
+if [[ "$(id -u)" -ne 0 ]]; then echo "STOP: run as root (sudo)" >&2; exit 1; fi
+if [[ ! -s "$dump" ]]; then echo "STOP: no copy in $dump" >&2; exit 1; fi
+exec 3<"$dump"
+cd /
+
+as_postgres() { runuser -u postgres -- "$@"; }
+facts() {
+  as_postgres psql -X -At -v ON_ERROR_STOP=1 -d "$1" -c "
+    SELECT 'metric_values', count(*), sum(value::numeric) FROM metric_values
+    UNION ALL SELECT 'allowed_users', count(*), count(revoked_at) FROM allowed_users
+    UNION ALL SELECT 'ingest_keys', count(*), count(revoked_at) FROM ingest_keys"
+}
+
+check="dashboard_check_$(date -u +%Y%m%d%H%M%S)_$$"
+as_postgres createdb --template=template0 --encoding=UTF8 --locale=C "$check"  # an error ends the script here
+trap 'as_postgres dropdb "$check"' EXIT                                        # drops only the database made above
+as_postgres pg_restore --no-owner --no-privileges --single-transaction --dbname="$check" <&3
+
+working="$(facts dashboard)"
+restored="$(facts "$check")"
+printf 'working:\n%s\nrestored:\n%s\n' "$working" "$restored"
+if [[ "$working" != "$restored" ]]; then
+  echo "DIFFERENT: if the dashboard got new data after the copy, make a new copy and repeat" >&2
+  exit 1
+fi
+echo "restore ok"
+```
 
 **Ключ для сборщика** (печатается один раз; сразу записать в `collector.env`):
 
@@ -1804,15 +2092,15 @@ sudo systemctl enable --now dashboard dashboard-bot dashboard-collector.timer da
 ```ini
 [Unit]
 Description=Business dashboard backend
-After=network-online.target postgresql.service
-Wants=network-online.target postgresql.service
+After=network-online.target postgresql@17-main.service
+Wants=network-online.target postgresql@17-main.service
 
 [Service]
 User=dashboard
 Group=dashboard
 WorkingDirectory=/opt/dashboard
 EnvironmentFile=/etc/dashboard/backend.env
-ExecStart=/opt/dashboard/venv/bin/uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-access-log
+ExecStart=/opt/dashboard/venv/bin/python -m uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --no-access-log
 Restart=always
 RestartSec=3
 NoNewPrivileges=true
@@ -1837,7 +2125,7 @@ User=dashboard
 Group=dashboard
 WorkingDirectory=/opt/dashboard
 EnvironmentFile=/etc/dashboard/bot.env
-ExecStart=/opt/dashboard/venv/bin/python bot/bot.py
+ExecStart=/opt/dashboard/venv/bin/python -m bot.bot
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -1888,12 +2176,14 @@ WantedBy=timers.target
 ```ini
 [Unit]
 Description=Business dashboard database backup (pg_dump, a consistent copy while the app runs)
-After=postgresql.service
+After=postgresql@17-main.service
 
 [Service]
 Type=oneshot
 User=dashboard
 Group=dashboard
+# The dashboard's own cluster, even when another PostgreSQL on this server listens on 5432
+Environment=PGCLUSTER=17/main
 # /var/lib/dashboard/backup is created for this user; copy its content off the server with your own tool
 StateDirectory=dashboard dashboard/backup
 UMask=0077
@@ -1906,8 +2196,6 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 ```
-
-Если `create_db.sh` назвал порт не 5432, добавьте в строку `pg_dump` параметр `--port=<порт>`.
 
 ```ini
 [Unit]
@@ -1947,7 +2235,7 @@ sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 **Кнопка меню бота** (после того, как адрес открывается):
 
 ```bash
-sudo -u dashboard bash -c 'set -a; . /etc/dashboard/bot.env; set +a; cd /opt/dashboard && venv/bin/python bot/bot.py set-menu'
+sudo -u dashboard bash -c 'set -a; . /etc/dashboard/bot.env; set +a; cd /opt/dashboard && venv/bin/python -m bot.bot set-menu'
 ```
 
 **Проверка с другого компьютера:**
@@ -1960,4 +2248,4 @@ curl -s -o /dev/null -w '%{http_code}\n' https://<домен>/api/summary   # mu
 
 Затем владелец открывает бота с телефона, нажимает «Дашборд» и видит экран. Чужой аккаунт должен получить отказ.
 
-**Обновление:** скопировать код (`rsync` как выше), `sudo systemctl restart dashboard dashboard-bot`. Схема базы обновляется сама при старте.
+**Обновление:** скопировать код (`rsync` как выше), `cd /opt/dashboard && sudo venv/bin/python -m pip install -r requirements.txt`, затем `sudo systemctl restart dashboard dashboard-bot`. Если менялись файлы `deploy/*.service`, сначала скопируйте их в `/etc/systemd/system/` и выполните `sudo systemctl daemon-reload`. Схема базы обновляется сама при старте.

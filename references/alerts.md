@@ -4,7 +4,7 @@
 
 Текст сводки пишет модель по уже посчитанным фактам. Числа считает код, модель их только формулирует, а проверка не пропускает ни одного числа, которого нет в фактах. Если модель недоступна или ошиблась, уходит текст по шаблону без модели.
 
-Код ниже написан на каркасе (Python, PostgreSQL, таблицы `metric_values` и `events`, systemd) и проверен тестами (что проверено, а что нет – в разделе 16). Берите его целиком: первый блок раздела 4 – файл `alerts/store.py`, все остальные блоки с кодом подряд – файл `alerts/morning.py`, а блок раздела 14 – тесты `tests/test_alerts.py`.
+Код ниже написан на каркасе (Python, PostgreSQL, таблицы `metric_values` и `events`, systemd) и проверен тестами (что проверено, а что нет – в разделе 16). Берите его целиком: первый блок раздела 4 – файл `alerts/store.py`, блоки разделов 5–7 и 9–11 подряд – файл `alerts/morning.py`, блоки раздела 12 – правки `bot/bot.py`, а блок раздела 14 – тесты `tests/test_alerts.py`.
 
 ## 1. Что получает владелец
 
@@ -70,8 +70,8 @@ dashboard/
 # /etc/dashboard/alerts.env (never commit; fill on the server)
 BOT_TOKEN="<<same bot token as in bot.env>>"
 # The local socket: PostgreSQL lets the system user «dashboard» in as the role «dashboard», so no password is copied here.
-# Another port: add &port=<port>. Then keep the quotes.
-DATABASE_URL="postgresql:///dashboard?host=/var/run/postgresql"
+# The port is the one that create_db.sh printed (5433 when another PostgreSQL works on this server). Keep the quotes.
+DATABASE_URL="postgresql:///dashboard?host=/var/run/postgresql&port=5432"
 BUSINESS_TZ="<<same as in backend.env>>"
 CURRENCY=₽
 PUBLIC_URL="https://<<your domain>>"
@@ -123,9 +123,12 @@ httpx
 
 from __future__ import annotations
 
+import os
 import re
 
-from app.db import UTC_NOW, Conn
+import psycopg
+
+from app.db import UTC_NOW, Conn, connect
 from app.metrics import BY_KEY, SUMMARY_KEYS
 
 SCHEMA = f"""
@@ -233,6 +236,23 @@ def alerts_command(conn: Conn, args: str) -> str:
             f"Тревоги: {'включены' if cfg['alerts.enabled'] == '1' else 'выключены'}, порог падения {cfg['alerts.drop_pct']}%, "
             f"тишина {cfg['alerts.quiet_from']}–{cfg['alerts.quiet_to']}.\n"
             "Изменить: /alerts time 08:30, /alerts digest off, /alerts alarm on, /alerts drop 30.")
+
+
+def bot_reply(text: str, sender_id: int) -> str | None:
+    """The bot's answer to «/alerts ...», None for any other text. Reads DATABASE_URL and ALERTS_OWNER_ID (bot.env)."""
+    command, _, args = text.strip().partition(" ")
+    if command != "/alerts":
+        return None
+    if str(sender_id) != os.environ.get("ALERTS_OWNER_ID", "").strip():
+        return "Настройки сводки меняет только владелец."
+    try:
+        conn = connect(os.environ.get("DATABASE_URL", ""))
+        try:
+            return alerts_command(conn, args)
+        finally:
+            conn.close()
+    except (psycopg.Error, RuntimeError):
+        return "База недоступна, попробуйте через минуту."
 ```
 
 ## 5. Сбор фактов
@@ -267,6 +287,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from statistics import fmean
 from zoneinfo import ZoneInfo
@@ -625,24 +646,25 @@ def template_text(facts: dict) -> str:
     return "\n".join(lines)
 
 
-UNKNOWN_CALL_USD = 0.05  # charged against the budget when the answer carries no cost
+UNKNOWN_CALL_USD = Decimal("0.05")  # charged against the budget when the answer carries no cost
 
 
-def spent_this_month(conn: Conn, today: date) -> float:
-    """Model spend of the month in USD; a call with an unknown cost counts as UNKNOWN_CALL_USD, never as zero."""
-    row = conn.execute("SELECT COALESCE(SUM(COALESCE(cost_usd, %s)), 0) AS s FROM alert_spend WHERE substr(day, 1, 7) = %s",
+def spent_this_month(conn: Conn, today: date) -> Decimal:
+    """Model spend of the month in USD; a call with an unknown cost counts as UNKNOWN_CALL_USD, never as zero.
+    Decimal: as floats 0.70 + 0.10 is less than 0.80, and the budget would allow one call too many."""
+    row = conn.execute("SELECT COALESCE(SUM(COALESCE(cost_usd::numeric, %s)), 0) AS s FROM alert_spend WHERE substr(day, 1, 7) = %s",
                        (UNKNOWN_CALL_USD, today.isoformat()[:7])).fetchone()
-    return float(row["s"])
+    return Decimal(row["s"])
 
 
-def monthly_budget() -> float | None:
+def monthly_budget() -> Decimal | None:
     """ALERTS_MONTHLY_BUDGET_USD as a positive finite number; None when empty, not a number or <= 0."""
     try:
-        value = float(os.environ.get("ALERTS_MONTHLY_BUDGET_USD", ""))
-    except ValueError:
+        value = Decimal(os.environ.get("ALERTS_MONTHLY_BUDGET_USD", "").strip())
+    except InvalidOperation:
         logger.warning("ALERTS_MONTHLY_BUDGET_USD is empty or not a number")
         return None
-    return value if 0 < value < float("inf") else None
+    return value if value.is_finite() and value > 0 else None
 
 
 def ask_openrouter(system: str, user: str) -> tuple[str, float | None]:
@@ -852,6 +874,11 @@ def events_between(conn: Conn, kind: str, start: datetime, end: datetime) -> int
     return int(row["n"])
 
 
+def last_hours(conn: Conn, kind: str, end: datetime, hours: int) -> int:
+    """Events of the REAL ``hours`` before ``end``: counted in UTC, else a clock change makes six hours five or seven."""
+    return events_between(conn, kind, end.astimezone(timezone.utc) - timedelta(hours=hours), end)
+
+
 def event_alerts(conn: Conn, now: datetime, cfg: dict[str, str]) -> list[tuple[str, str]]:
     """[(subject, text)] for event kinds that are dead (no events for N hours) or far below the usual pace today.
     The usual pace = the same time window on each of the 7 previous days. Small bases are ignored."""
@@ -859,9 +886,8 @@ def event_alerts(conn: Conn, now: datetime, cfg: dict[str, str]) -> list[tuple[s
     hours, drop, min_base = int(cfg["alerts.zero_hours"]), float(cfg["alerts.drop_pct"]), float(cfg["alerts.min_base"])
     day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
     for kind in [k for k in cfg["alerts.events"].split(",") if k]:
-        win = fmean(events_between(conn, kind, now - timedelta(days=i, hours=hours), now - timedelta(days=i))
-                    for i in range(1, 8))
-        if win >= 1 and events_between(conn, kind, now - timedelta(hours=hours), now) == 0:
+        win = fmean(last_hours(conn, kind, now - timedelta(days=i), hours) for i in range(1, 8))
+        if win >= 1 and last_hours(conn, kind, now, hours) == 0:
             out.append((f"zero:{kind}", f"{kind}: ни одного события за {hours} ч (в это время обычно около {win:.0f}). "
                                         "Проверьте источник и сборщик."))
         usual = fmean(events_between(conn, kind, day0 - timedelta(days=i), now - timedelta(days=i)) for i in range(1, 8))
@@ -1008,8 +1034,8 @@ sudo -u dashboard bash -c 'set -a; . /etc/dashboard/alerts.env; set +a; cd /opt/
 ```ini
 [Unit]
 Description=Dashboard morning digest and alerts
-After=network-online.target postgresql.service
-Wants=network-online.target postgresql.service
+After=network-online.target postgresql@17-main.service
+Wants=network-online.target postgresql@17-main.service
 
 [Service]
 Type=oneshot
@@ -1051,8 +1077,47 @@ journalctl -u dashboard-alerts -n 50
 
 Все настройки лежат в `alert_settings`. Менять их можно двумя способами, оба вызывают `store.set_setting`: он проверяет ключ и значение (неизвестный ключ и неверное значение отклоняются). Выберите один способ и скажите владельцу, как менять настройки; по умолчанию достаточно команды:
 
-- **Команда бота.** В `handle` из `bot/bot.py` для сообщения, начинающегося с `/alerts`, вызовите `alerts_command(conn, текст_после_команды)` и отправьте ответ. Команды: `/alerts` (показать), `/alerts time 08:30`, `/alerts digest off|on`, `/alerts alarm off|on`, `/alerts drop 30`, `/alerts metrics sales.revenue,marketing.leads`, `/alerts charts cards,line:sales.revenue`. Боту для этого нужен доступ к базе (та же строка `DATABASE_URL` через локальный сокет, что в `alerts.env`, – в `bot.env`; пароля в ней нет). Команду принимают только от `ALERTS_OWNER_ID`.
+- **Команда бота.** Отвечает `bot_reply` из `alerts/store.py`, в `bot/bot.py` нужны две правки (ниже). Команды: `/alerts` (показать), `/alerts time 08:30`, `/alerts digest off|on`, `/alerts alarm off|on`, `/alerts drop 30`, `/alerts metrics sales.revenue,marketing.leads`, `/alerts charts cards,line:sales.revenue`. В `bot.env` добавьте две строки из `alerts.env`: `DATABASE_URL` (через локальный сокет, пароля в ней нет) и `ALERTS_OWNER_ID`. Команду принимают только от владельца. Служба бота должна запускаться как `python -m bot.bot` (так в `starter.md`): при запуске `python bot/bot.py` бот не найдёт `alerts` и `app`.
 - **Экран в мини-приложении.** Адреса `GET` и `PUT /api/alerts` в backend, который проверяет initData и allowlist и вызывает те же функции. Экран: переключатель сводки, поле времени, список метрик, переключатель алертов, порог. Этот путь удобнее для списков метрик и не требует доступа бота к базе.
+
+#### `bot/bot.py` (правка 1: импорт)
+
+Найти:
+```python
+from typing import Any
+
+logger = logging.getLogger("dashboard-bot")
+```
+Заменить на:
+```python
+from typing import Any
+
+from alerts.store import bot_reply
+
+logger = logging.getLogger("dashboard-bot")
+```
+
+#### `bot/bot.py` (правка 2: ответ на `/alerts` в `handle`)
+
+Найти:
+```python
+    call(token, "sendMessage", {"chat_id": chat["id"], "text": "Дашборд компании. Нажмите кнопку ниже.",
+```
+Заменить на:
+```python
+    reply = bot_reply(msg.get("text") or "", int(msg["from"]["id"]))
+    if reply is not None:
+        call(token, "sendMessage", {"chat_id": chat["id"], "text": reply})
+        return
+    call(token, "sendMessage", {"chat_id": chat["id"], "text": "Дашборд компании. Нажмите кнопку ниже.",
+```
+
+Проверка на сервере, в том же окружении, что у службы (Telegram не нужен; ответ – текущие настройки):
+
+```bash
+sudo systemd-run --quiet --wait --pipe -p User=dashboard -p WorkingDirectory=/opt/dashboard -p EnvironmentFile=/etc/dashboard/bot.env \
+  /opt/dashboard/venv/bin/python -c 'import os; from bot import bot; print(bot.bot_reply("/alerts", int(os.environ["ALERTS_OWNER_ID"])))'
+```
 
 ## 13. Безопасность
 
@@ -1102,14 +1167,17 @@ import logging
 import sys
 from collections.abc import Callable, Iterator
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 
 from alerts import morning, store
 from app.db import UTC_NOW, Conn, connect, migrate
+from bot import bot as bot_module
 
 OWNER, SECOND = 5_000_000_011, 222  # the first id is above 2**31 on purpose
 NOW = datetime(2026, 3, 20, 9, 5, tzinfo=timezone.utc)
@@ -1233,10 +1301,15 @@ def test_model_budget_and_fallback(conn: Conn, monkeypatch: pytest.MonkeyPatch) 
     assert run(("777", 0.1), ("888", 0.1)) == ("template", 2)
     assert run(("777", None)) == ("template", 1)  # unknown cost: no second paid call
     assert run(httpx.ConnectError("x")) == ("template", 1)
-    assert morning.spent_this_month(conn, today) == pytest.approx(0.5 + 2 * morning.UNKNOWN_CALL_USD)
+    assert morning.spent_this_month(conn, today) == Decimal("0.60")
     assert run(("777", 0.5), (good, 0.1)) == ("template", 1)  # the first answer used the month up: no repair call
     assert run() == ("template", 0)
     assert morning.spent_this_month(conn, today + timedelta(days=31)) == 0
+    conn.execute("DELETE FROM alert_spend")
+    morning.record_spend(conn, today, 0.70)
+    morning.record_spend(conn, today, 0.10)
+    monkeypatch.setenv("ALERTS_MONTHLY_BUDGET_USD", "0.80")
+    assert run((good, 0.1)) == ("template", 0)  # exactly spent; as floats the sum would be 0.7999...
 
 
 def test_digest_goes_once_to_allowed_recipients(conn: Conn, sent: list[tuple[str, dict[str, Any]]], tmp_path: Path) -> None:
@@ -1313,6 +1386,32 @@ def test_threshold_alerts(conn: Conn, sent: list[tuple[str, dict[str, Any]]]) ->
     assert morning.send_alerts(conn, now, {**cfg, "alerts.max_per_day": "2"}, APP) == 1  # the daily limit counts the first one
 
 
+def test_silence_is_measured_in_real_hours(conn: Conn) -> None:
+    conn.execute(EVENTS)
+    now = datetime(2026, 3, 29, 6, 0, tzinfo=ZoneInfo("Europe/Berlin"))  # the clock jumped from 02:00 to 03:00 this night
+    add_events(conn, "lead", datetime(2026, 3, 28, 22, 30, tzinfo=timezone.utc), 1)  # 5.5 real hours ago
+    assert morning.last_hours(conn, "lead", now, 6) == 1 and morning.last_hours(conn, "lead", now, 5) == 0
+
+
+def test_bot_answers_alerts_to_the_owner_only(conn: Conn, new_db: Callable[[], str], monkeypatch: pytest.MonkeyPatch) -> None:
+    url = new_db()
+    fresh = connect(url)
+    migrate(fresh, [OWNER])
+    store.ensure_tables(fresh, OWNER)
+    calls: list[str] = []
+    monkeypatch.setattr(bot_module, "call", lambda token, method, body, timeout=40: calls.append(body["text"]))
+    monkeypatch.setenv("DATABASE_URL", url)
+    monkeypatch.setenv("ALERTS_OWNER_ID", str(OWNER))
+    for who, text in ((OWNER, "/alerts time 07:15"), (SECOND, "/alerts time 01:00"), (OWNER, "/start")):
+        bot_module.handle("t", {"message": {"chat": {"id": who, "type": "private"}, "from": {"id": who}, "text": text}},
+                          frozenset({OWNER, SECOND}), APP)
+    assert "в 07:15" in calls[0] and "только владелец" in calls[1] and "кнопку" in calls[2]
+    assert store.load_cfg(fresh)["digest.time"] == "07:15"
+    fresh.close()
+    monkeypatch.setenv("DATABASE_URL", "")
+    assert "недоступна" in (store.bot_reply("/alerts", OWNER) or "")
+
+
 def test_settings_command(conn: Conn) -> None:
     assert "в 08:30" in store.alerts_command(conn, "time 08:30") and "выключена" in store.alerts_command(conn, "digest off")
     assert "Не понял" in store.alerts_command(conn, "time 25:00") and "Не понял" in store.alerts_command(conn, "metrics no.such")
@@ -1363,7 +1462,7 @@ def test_token_never_leaks(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCa
 
 ## 16. Что проверено, что нет
 
-Что запускалось. Блоки кода извлечены из этого файла (первый блок раздела 4 – `alerts/store.py`, блок раздела 14 – `tests/test_alerts.py`, остальные подряд – `alerts/morning.py`) и положены на каркас из `starter.md`. Тесты прогнаны под pytest на Python 3.12 и настоящем PostgreSQL 17 (временный сервер из `tools/with_pg.sh`), пропущенных нет. Сеть подставная: в Telegram и OpenRouter ничего не отправлялось, агент запускался как подставная команда. Картинки проверены как настоящие PNG, их вид на телефоне не смотрелся; без таблицы `events` сводка уходит, а код возврата равен 1. Время «старой» строки передаётся параметром, а не функцией базы: его задаёт код.
+Что запускалось. Блоки кода извлечены из этого файла (первый блок раздела 4 – `alerts/store.py`, блоки раздела 12 – правки `bot/bot.py`, блок раздела 14 – `tests/test_alerts.py`, остальные подряд – `alerts/morning.py`) и положены на каркас из `starter.md`. Тесты прогнаны под pytest на Python 3.12 и настоящем PostgreSQL 17 (временный сервер из `tools/with_pg.sh`), пропущенных нет. Сеть подставная: в Telegram и OpenRouter ничего не отправлялось, агент запускался как подставная команда. Картинки проверены как настоящие PNG, их вид на телефоне не смотрелся; без таблицы `events` сводка уходит, а код возврата равен 1. Время «старой» строки передаётся параметром, а не функцией базы: его задаёт код.
 
 Не проверено:
 - реальная отправка в Telegram: формат вызовов `sendPhoto`, `sendMediaGroup`, `sendMessage` и пределы (подпись 1024, сообщение 4096, альбом 2–10, размер фото, кнопка `web_app` только в личном чате) собраны по документации Bot API, но не сверены с ней в этой работе;
